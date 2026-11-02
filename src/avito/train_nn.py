@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader
 from avito.data import WORK_DIR
 from avito.metric import ndcg
 from avito.nn_data import TrainStream, eval_batches
-from avito.nn_model import Ranker, listwise_loss
+from avito.nn_model import Ranker, listwise_loss, train_loss_inputs
 
 
 def to_device(b: dict, device) -> dict:
@@ -120,7 +120,8 @@ def main() -> None:
         d = to_device(b, device)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             s = model.train_logits(d)
-        loss = listwise_loss(s, d["y"], d["c_mask"])
+        loss_mask, loss_w = train_loss_inputs(d, cfg)
+        loss = listwise_loss(s, d["y"], loss_mask, loss_w)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])

@@ -4,7 +4,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, listwise_loss, numeric_features  # noqa: E402
+from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, listwise_loss, numeric_features, train_loss_inputs  # noqa: E402
 
 CFG = {"d": 16, "heads": 2, "dropout": 0.0, "hist_tokens": 8, "hist_layers": 1, "cand_layers": 1, "use_pal": True}
 
@@ -88,3 +88,30 @@ def test_model_equivariant_ignores_padding_and_pal_only_in_training():
     # PAL shifts training logits and is absent at inference
     torch.nn.init.constant_(model.pal.weight, 1.0)
     assert torch.allclose(model.train_logits(d)[d["c_mask"]], s[d["c_mask"]] + 1.0, atol=1e-4)
+
+
+def test_train_loss_inputs_defaults_keep_the_old_loss():
+    d = batch()
+    d["y"] = (d["pos"] % 5 == 0).float() * d["c_mask"]
+    s = torch.rand(d["y"].shape)
+    mask, w = train_loss_inputs(d, {})
+    assert mask is d["c_mask"] and w is None
+    assert listwise_loss(s, d["y"], mask, w) == listwise_loss(s, d["y"], d["c_mask"])
+
+
+def test_neg_tail_drops_only_negatives_far_below_the_last_positive():
+    d = batch()
+    d["c_mask"] = torch.ones(1, 4, dtype=torch.bool)
+    d["pos"] = torch.tensor([[0, 3, 10, 50]])
+    d["y"] = torch.tensor([[0.0, 1.0, 0.0, 0.0]])
+    mask, _ = train_loss_inputs(d, {"neg_tail": 10})
+    assert mask.tolist() == [[True, True, True, False]]
+
+
+def test_ipw_weights_grow_with_position_and_are_clipped():
+    d = batch()
+    d["pos"] = torch.tensor([[0, 3, 299]])
+    d["c_mask"] = torch.ones(1, 3, dtype=torch.bool)
+    d["y"] = torch.zeros(1, 3)
+    _, w = train_loss_inputs(d, {"ipw_eta": 0.5, "ipw_clip": 10.0})
+    assert torch.allclose(w, torch.tensor([[1.0, 2.0, 10.0]]))

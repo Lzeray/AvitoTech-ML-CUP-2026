@@ -215,8 +215,27 @@ class Ranker(nn.Module):
         return s
 
 
-def listwise_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """ListMLE truncated to the positives: each positive must beat all not-yet-picked candidates. Mean per feed."""
+def train_loss_inputs(b: dict, cfg: dict) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Debiasing of the train stream: the loss mask and the per-candidate weights. Both are off unless set in cfg.
+
+    neg_tail=k: negatives more than k positions below the last positive leave the loss, they were probably never seen.
+    The model still sees those candidates, as it does at inference.
+    ipw_eta=e: positives are weighted by 1/propensity with propensity ~ (pos+1)^-e, clipped at ipw_clip.
+    """
+    mask, w = b["c_mask"], None
+    k = cfg.get("neg_tail")
+    if k is not None:
+        last = (b["pos"] * ((b["y"] > 0) & mask)).amax(1, keepdim=True)
+        mask = mask & (b["pos"] <= last + k)
+    e = cfg.get("ipw_eta")
+    if e:
+        w = (b["pos"].float() + 1).pow(e).clamp(max=cfg.get("ipw_clip", 10.0))
+    return mask, w
+
+
+def listwise_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+    """ListMLE truncated to the positives: each positive must beat all not-yet-picked candidates.
+    Mean per feed; with `weight` it is a weighted mean over the positives of the batch."""
     s = s.float().masked_fill(~mask, -1e4)
     key = (y > 0).float() * 2 + torch.rand_like(s)      # positives first, random order among ties
     key = key.masked_fill(~mask, -1.0)
@@ -225,4 +244,7 @@ def listwise_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor) -> torch
     is_pos = (y > 0).gather(1, order) & mask.gather(1, order)
     log_den = ss.flip(1).logcumsumexp(1).flip(1)
     nll = (log_den - ss) * is_pos
+    if weight is not None:
+        w = weight.gather(1, order) * is_pos
+        return (nll * w).sum() / w.sum().clamp(min=1e-6)
     return (nll.sum(1) / is_pos.sum(1).clamp(min=1)).mean()
