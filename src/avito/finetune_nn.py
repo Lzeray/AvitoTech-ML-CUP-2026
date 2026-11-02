@@ -87,6 +87,7 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=50)
     ap.add_argument("--ema", type=float, default=0.99)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--scratch", action="store_true", help="random init instead of the checkpoint: randomized feeds only")
     ap.add_argument("--predict-test", action="store_true")
     ap.add_argument("--refit-only", action="store_true", help="skip CV: refit on all of val for --epochs and predict test")
     a = ap.parse_args()
@@ -99,6 +100,9 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     ck = torch.load(runs / a.run / "best.pt", map_location=device)
     cfg, state = ck["cfg"], ck["ema"]
+    if a.scratch:
+        torch.manual_seed(a.seed)
+        state = Ranker(cfg).to(device).state_dict()
 
     t0 = time.time()
     va = eval_batches("val", cfg["max_hist"])
