@@ -1,0 +1,11 @@
+[Unit]
+Description=Apply safe NVIDIA GPU power/clock limits
+After=multi-user.target nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gpu-limits.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
