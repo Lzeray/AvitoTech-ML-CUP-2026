@@ -13,15 +13,9 @@ import math
 import torch
 import torch.nn.functional as F
 
-from avito.nn_model import Ranker, rank_loss
+from avito.nn_model import N_BUCKETS, Ranker, bucketize, rank_loss
 
-EDGES = (1, 2, 4, 8, 16, 32, 64, 128)  # buckets: 0, 1, 2-3, 4-7, ..., 64-127, 128+
-N_BUCKETS = len(EDGES) + 1
 MAX_LOG_W = math.log(20.0)
-
-
-def bucketize(pos: torch.Tensor) -> torch.Tensor:
-    return torch.bucketize(pos, torch.tensor(EDGES, device=pos.device), right=True)
 
 
 class MetaWeights:

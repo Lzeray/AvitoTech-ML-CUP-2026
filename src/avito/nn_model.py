@@ -16,6 +16,12 @@ N_SRC = 31
 RANK_COLS = 13  # the first RANK_COLS numeric columns also get a within-feed rank
 Z_COLS = 46     # the first Z_COLS numeric columns (all but feed-level ones) also get a within-feed z-score
 N_BASE = 49
+POS_EDGES = (1, 2, 4, 8, 16, 32, 64, 128)  # position buckets: 0, 1, 2-3, 4-7, ..., 64-127, 128+
+N_BUCKETS = len(POS_EDGES) + 1
+
+
+def bucketize(pos: torch.Tensor) -> torch.Tensor:
+    return torch.bucketize(pos, torch.tensor(POS_EDGES, device=pos.device), right=True)
 
 
 def _masked_max(s: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
@@ -188,6 +194,10 @@ class Ranker(nn.Module):
         self.pal = nn.Embedding(300, 1) if cfg["use_pal"] else None
         if self.pal is not None:
             nn.init.zeros_(self.pal.weight)
+        # the position effect differs by category (val/train positive rate ratio 0.60-0.83), also dropped at inference
+        self.pal_cat = nn.Embedding(N_CAT * N_BUCKETS, 1) if cfg.get("pal_cat") else None
+        if self.pal_cat is not None:
+            nn.init.zeros_(self.pal_cat.weight)
 
     def forward(self, b: dict) -> torch.Tensor:
         x = numeric_features(b)
@@ -212,6 +222,8 @@ class Ranker(nn.Module):
         s = self(b)
         if self.pal is not None:
             s = s + self.pal(b["pos"]).squeeze(-1)
+        if self.pal_cat is not None:
+            s = s + self.pal_cat(b["c_cat"] * N_BUCKETS + bucketize(b["pos"])).squeeze(-1)
         return s
 
 

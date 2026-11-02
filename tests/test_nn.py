@@ -166,3 +166,15 @@ def test_meta_similarities_run_end_to_end():
         finally:
             mw.torch.autocast = real
     assert sim.shape == (N_BUCKETS,) and torch.isfinite(sim).all() and sim.abs().sum() > 0
+
+
+def test_pal_cat_changes_train_logits_only():
+    cfg = dict(d=32, heads=2, dropout=0.0, hist_tokens=8, hist_layers=1, cand_layers=1, use_pal=True, pal_cat=True)
+    model = Ranker(cfg).eval()
+    d = batch()
+    with torch.no_grad():
+        before = model(d).clone()
+        same = model.train_logits(d).clone()
+        model.pal_cat.weight.fill_(1.0)
+        assert torch.equal(model(d), before)
+        assert torch.allclose(model.train_logits(d), same + 1.0)
