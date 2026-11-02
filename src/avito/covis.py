@@ -167,7 +167,7 @@ def main() -> None:
             rows.append(pl.DataFrame({"feed_id": np.repeat(fid[i], m), "item_id": cv_[co[i]:co[i + 1]]}).hstack(
                 pl.DataFrame(feats, schema=["cv_log", "cv_norm", "cv_max", "pos_log", "pos_norm", "pos_max"])))
     feats = pl.concat(rows)
-    feats.write_parquet(out / f"{a.split}_{a.parts or 'all'}.parquet")
+    feats.write_parquet(out / f"{a.split}_{a.parts or 'all'}_w{a.window}.parquet")
     names = [c for c in feats.columns if c not in ("feed_id", "item_id")]
     print(f"features done, {time.time() - t0:.0f}s; non-zero share:",
           {c: round(float((feats[c] > 0).mean()), 3) for c in names}, flush=True)
