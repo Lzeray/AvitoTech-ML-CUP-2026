@@ -4,7 +4,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, listwise_loss, numeric_features, train_loss_inputs  # noqa: E402
+from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, lambda_loss, listwise_loss, numeric_features, train_loss_inputs  # noqa: E402
 
 CFG = {"d": 16, "heads": 2, "dropout": 0.0, "hist_tokens": 8, "hist_layers": 1, "cand_layers": 1, "use_pal": True}
 
@@ -118,3 +118,19 @@ def test_ipw_weights_grow_with_position_and_are_clipped():
     d["y"] = torch.zeros(1, 3)
     _, w = train_loss_inputs(d, {"ipw_eta": 0.5, "ipw_clip": 10.0})
     assert torch.allclose(w, torch.tensor([[1.0, 2.0, 10.0]]))
+
+
+def test_lambda_loss_prefers_positive_on_top_and_ignores_masked():
+    y = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    m = torch.tensor([[True, True, True, False]])
+    good = lambda_loss(torch.tensor([[3.0, 1.0, 0.0, 9.0]]), y, m)
+    bad = lambda_loss(torch.tensor([[0.0, 1.0, 3.0, 9.0]]), y, m)
+    assert good < bad
+    # the masked candidate must not change anything
+    assert lambda_loss(torch.tensor([[3.0, 1.0, 0.0, -9.0]]), y, m) == good
+
+
+def test_lambda_loss_gradient_pushes_the_positive_up():
+    s = torch.tensor([[0.0, 1.0, 2.0]], requires_grad=True)
+    lambda_loss(s, torch.tensor([[1.0, 0.0, 0.0]]), torch.ones(1, 3, dtype=torch.bool)).backward()
+    assert s.grad[0, 0] < 0 < s.grad[0, 2]

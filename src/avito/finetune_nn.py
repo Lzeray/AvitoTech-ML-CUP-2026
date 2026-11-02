@@ -24,7 +24,7 @@ import torch
 from avito.data import WORK_DIR, item_embeddings, part_files
 from avito.metric import ndcg
 from avito.nn_data import Part, collate, eval_batches
-from avito.nn_model import Ranker, listwise_loss
+from avito.nn_model import Ranker, rank_loss
 from avito.train_nn import predict, to_device
 
 
@@ -55,7 +55,7 @@ def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.nd
                 g["lr"] = a.lr * min(1.0, (step + 1) / a.warmup)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 s = model(d)  # no PAL: val feeds are randomized, position carries no bias to explain away
-            loss = listwise_loss(s, d["y"], d["c_mask"])
+            loss = rank_loss(s, d["y"], d["c_mask"], None, cfg)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, cfg["grad_clip"])

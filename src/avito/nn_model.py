@@ -248,3 +248,35 @@ def listwise_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: 
         w = weight.gather(1, order) * is_pos
         return (nll * w).sum() / w.sum().clamp(min=1e-6)
     return (nll.sum(1) / is_pos.sum(1).clamp(min=1)).mean()
+
+
+def lambda_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+    """LambdaRank: logistic loss over positive x negative pairs, weighted by |delta NDCG| of swapping them.
+
+    The discount and the IDCG@30 normalization match avito.metric. Mean per feed.
+    """
+    s = s.float().masked_fill(~mask, -1e4)
+    pos = (y > 0) & mask
+    neg = ~pos & mask
+    with torch.no_grad():
+        order = s.argsort(dim=1, descending=True)
+        rank = torch.zeros_like(order).scatter_(1, order, torch.arange(1, s.shape[1] + 1, device=s.device).expand_as(order))
+        disc = 1.0 / torch.log2(rank.float() + 1.0)
+        ideal = torch.cumsum(1.0 / torch.log2(torch.arange(2, 32, device=s.device, dtype=torch.float32)), 0)
+        n_pos = pos.sum(1).clamp(min=1, max=30)
+        delta = (disc[:, :, None] - disc[:, None, :]).abs() / ideal[n_pos - 1][:, None, None]
+        pair = pos[:, :, None] & neg[:, None, :]
+        w = delta * pair
+        if weight is not None:
+            w = w * weight[:, :, None]
+    per_feed = (F.softplus(s[:, None, :] - s[:, :, None]) * w).sum((1, 2))
+    return per_feed.mean()
+
+
+def rank_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None, cfg: dict) -> torch.Tensor:
+    name = cfg.get("loss", "listmle")
+    if name == "listmle":
+        return listwise_loss(s, y, mask, weight)
+    if name == "lambda":
+        return lambda_loss(s, y, mask, weight)
+    raise ValueError(f"unknown loss {name}")

@@ -20,10 +20,10 @@ import polars as pl
 import torch
 from torch.utils.data import DataLoader
 
-from avito.data import WORK_DIR
+from avito.data import WORK_DIR, item_embeddings, part_files
 from avito.metric import ndcg
-from avito.nn_data import TrainStream, eval_batches
-from avito.nn_model import Ranker, listwise_loss, train_loss_inputs
+from avito.nn_data import Part, TrainStream, collate, eval_batches
+from avito.nn_model import Ranker, rank_loss, train_loss_inputs
 
 
 def to_device(b: dict, device) -> dict:
@@ -59,6 +59,24 @@ def val_metrics(df: pl.DataFrame) -> dict:
     half = (df["user_id"].hash(seed=17) % 2 == 0).to_numpy()
     f, s, y = df["feed_id"].to_numpy(), df["score"].to_numpy(), df["target"].to_numpy()
     return {"val_A": ndcg(f[half], s[half], y[half]), "val_B": ndcg(f[~half], s[~half], y[~half]), "val_all": ndcg(f, s, y)}
+
+
+def val_stream(cfg: dict, seed: int):
+    """Endless training batches from randomized val. val_half="A" keeps half B unseen, so B stays an honest estimate."""
+    parts = [Part(f, cfg["max_hist"]) for f in part_files("val")]
+    mm = item_embeddings("val")
+    half = cfg.get("val_half", "A")
+    # same user split as val_metrics
+    keep = [(pl.Series(p.user_id).hash(seed=17) % 2 == 0).to_numpy() if half == "A" else np.ones(p.n, dtype=bool) for p in parts]
+    rng = np.random.default_rng(seed)
+    while True:
+        chunks = []
+        for i, m in enumerate(keep):
+            ids = rng.permutation(np.flatnonzero(m))
+            chunks += [(i, ids[s:s + cfg["batch_size"]]) for s in range(0, len(ids), cfg["batch_size"])]
+        for j in rng.permutation(len(chunks)):
+            i, ids = chunks[j]
+            yield collate(parts[i], ids, mm, cfg["max_cands"], rng)
 
 
 def main() -> None:
@@ -111,17 +129,23 @@ def main() -> None:
                         persistent_workers=True, multiprocessing_context="spawn")  # polars deadlocks after fork
     log = open(out / "log.jsonl", "a")
     t_log, loss_sum, n_sum, feeds = time.time(), 0.0, 0, 0
+    val_frac = cfg.get("val_frac", 0.0)
+    vs = val_stream(cfg, cfg["seed"]) if val_frac else None
+    mix_rng = np.random.default_rng(cfg["seed"])
     model.train()
     for b in loader:
         if step >= cfg["max_steps"]:
             break
+        is_val = val_frac > 0 and mix_rng.random() < val_frac
+        if is_val:
+            b = next(vs)
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
         d = to_device(b, device)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            s = model.train_logits(d)
-        loss_mask, loss_w = train_loss_inputs(d, cfg)
-        loss = listwise_loss(s, d["y"], loss_mask, loss_w)
+            s = model(d) if is_val else model.train_logits(d)  # val feeds are randomized: nothing for PAL to explain
+        loss_mask, loss_w = (d["c_mask"], None) if is_val else train_loss_inputs(d, cfg)
+        loss = rank_loss(s, d["y"], loss_mask, loss_w, cfg)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
@@ -146,7 +170,8 @@ def main() -> None:
             m.update(step=step, elapsed=time.time() - t0)
             print("EVAL", json.dumps({k: round(v, 5) for k, v in m.items()}), flush=True)
             log.write(json.dumps({"eval": m}) + "\n"); log.flush()
-            if m["val_A"] > best:
+            # when val feeds are trained on, val_A is not a clean selection signal: keep the last checkpoint instead
+            if val_frac or m["val_A"] > best:
                 best = m["val_A"]
                 torch.save({"ema": ema.state_dict(), "cfg": cfg, "step": step, "metrics": m}, out / "best.pt")
             torch.save({"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
