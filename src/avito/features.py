@@ -22,7 +22,7 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 
-from avito.data import WORK_DIR, item_embeddings, part_files
+from avito.data import WORK_DIR, flat_list as _flat, item_embeddings, part_files
 
 N_EVENT_TYPES = 10          # history__event_type codes 1..10 (0 = unknown)
 SOURCE_GROUPS = (0, 1, 2, 3)  # frequent event sources; the rest -> "other"
@@ -31,17 +31,6 @@ RANK_COLS = ["f1", "f2", "f3", "f4", "f5", "u_cos", "u_dot", "s_max", "s_mean", 
              "s_last1", "s_max10", "cat_cnt", "cat_first", "c_central"]
 
 _EMB: np.memmap | None = None
-
-
-def _flat(s: pl.Series) -> tuple[np.ndarray, np.ndarray]:
-    """List column -> (flat values, offsets) without polars' null-on-empty explode semantics."""
-    arr = s.to_arrow()
-    if isinstance(arr, pa.ChunkedArray):
-        arr = arr.combine_chunks()
-    lengths = arr.value_lengths().fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
-    offsets = np.concatenate([[0], np.cumsum(lengths)])
-    values = arr.flatten().to_numpy(zero_copy_only=False)
-    return values, offsets
 
 
 def _lookup(idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

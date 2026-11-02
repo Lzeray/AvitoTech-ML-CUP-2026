@@ -1,0 +1,90 @@
+import math
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, listwise_loss, numeric_features  # noqa: E402
+
+CFG = {"d": 16, "heads": 2, "dropout": 0.0, "hist_tokens": 8, "hist_layers": 1, "cand_layers": 1, "use_pal": True}
+
+
+def batch(b=3, c=6, h=10):
+    g = torch.Generator().manual_seed(0)
+    c_mask = torch.ones(b, c, dtype=torch.bool)
+    c_mask[1, 4:] = False
+    h_mask = torch.ones(b, h, dtype=torch.bool)
+    h_mask[1, 5:] = False
+    h_mask[2] = False  # user without history
+    c_miss = torch.zeros(b, c, dtype=torch.bool)
+    c_miss[0, 1] = True
+    h_miss = torch.zeros(b, h, dtype=torch.bool)
+    h_miss[0, 0] = True
+    c_emb = torch.randint(-127, 127, (b, c, 128), generator=g, dtype=torch.int8)
+    c_emb[c_miss] = 0
+    h_emb = torch.randint(-127, 127, (b, h, 128), generator=g, dtype=torch.int8)
+    h_emb[h_miss] = 0
+    d = dict(
+        c_mask=c_mask, h_mask=h_mask, c_miss=c_miss, h_miss=h_miss, c_emb=c_emb, h_emb=h_emb,
+        user=torch.randint(-127, 127, (b, 128), generator=g, dtype=torch.int8),
+        c_cat=torch.randint(1, 54, (b, c), generator=g), h_cat=torch.randint(1, 54, (b, h), generator=g),
+        h_type=torch.randint(1, 11, (b, h), generator=g), h_src=torch.randint(0, 31, (b, h), generator=g),
+        f=torch.rand(b, c, 5, generator=g), pos=torch.randint(0, 300, (b, c), generator=g),
+    )
+    for k in ("c_cat", "pos"):
+        d[k] = d[k] * c_mask
+    d["f"] = d["f"] * c_mask[..., None]
+    for k in ("h_cat", "h_type", "h_src"):
+        d[k] = d[k] * h_mask
+    return d
+
+
+def test_numeric_shape_finite_and_rank_range():
+    d = batch()
+    x = numeric_features(d)
+    assert x.shape == (3, 6, N_BASE + Z_COLS + RANK_COLS)
+    assert torch.isfinite(x).all()
+    assert (x[~d["c_mask"]] == 0).all()
+    r = x[..., -RANK_COLS:]
+    assert r.min() >= 0 and r.max() <= 1
+    # f1 rank of the fully valid feed 0 is exactly the percentile of f1
+    expected = d["f"][0, :, 0].argsort().argsort().float() / 5
+    assert torch.allclose(r[0, :, 0], expected)
+    # padded feed 1 has 4 valid candidates: ranks are a permutation of 0, 1/3, 2/3, 1
+    assert torch.allclose(r[1, :4, 0].sort().values, torch.tensor([0, 1 / 3, 2 / 3, 1.0]))
+
+
+def test_rank_ties_do_not_depend_on_candidate_order():
+    d = batch()
+    d["f"][0, :, 0] = 0.5  # all tied: the rank must not encode the position
+    r = numeric_features(d)[..., -RANK_COLS:]
+    assert torch.allclose(r[0, :, 0], torch.full((6,), 0.5))
+
+
+def test_loss_single_positive_is_softmax_ce():
+    s = torch.tensor([[2.0, 0.0, 1.0, 99.0]])
+    y = torch.tensor([[0.0, 1.0, 0.0, 0.0]])
+    m = torch.tensor([[True, True, True, False]])
+    want = -(0.0 - math.log(math.exp(2) + 1 + math.exp(1)))
+    assert listwise_loss(s, y, m).item() == pytest.approx(want, abs=1e-5)
+
+
+def test_model_equivariant_ignores_padding_and_pal_only_in_training():
+    torch.manual_seed(0)
+    model = Ranker(CFG).eval()
+    d = batch()
+    s = model(d)
+    assert torch.isfinite(s).all()
+    # shuffling candidates shuffles the scores
+    perm = torch.tensor([1, 0, 3, 2, 5, 4])
+    d2 = dict(d)
+    for k in ("c_mask", "c_miss", "c_emb", "c_cat", "f", "pos"):
+        d2[k] = d[k][:, perm]
+    assert torch.allclose(model(d2), s[:, perm], atol=1e-4)
+    # extra padding changes nothing for valid candidates
+    d3 = {k: (v[1:2]) for k, v in d.items()}
+    d4 = {k: v[1:2, :4] if k in ("c_mask", "c_miss", "c_emb", "c_cat", "f", "pos") else v[1:2] for k, v in d.items()}
+    assert torch.allclose(model(d3)[0, :4], model(d4)[0], atol=1e-4)
+    # PAL shifts training logits and is absent at inference
+    torch.nn.init.constant_(model.pal.weight, 1.0)
+    assert torch.allclose(model.train_logits(d)[d["c_mask"]], s[d["c_mask"]] + 1.0, atol=1e-4)

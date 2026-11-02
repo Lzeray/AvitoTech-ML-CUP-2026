@@ -1,0 +1,169 @@
+"""Train the listwise transformer on the train stream, select on val half A, report on val half B.
+
+    python -m avito.train_nn --name nn_v1 --config configs/nn_v1.json [--set max_steps=200 eval_every=100] [--resume]
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("POLARS_MAX_THREADS", "4")  # also inherited by the data workers
+
+import argparse
+import copy
+import json
+import math
+import time
+
+import numpy as np
+import polars as pl
+import torch
+from torch.utils.data import DataLoader
+
+from avito.data import WORK_DIR
+from avito.metric import ndcg
+from avito.nn_data import TrainStream, eval_batches
+from avito.nn_model import Ranker, listwise_loss
+
+
+def to_device(b: dict, device) -> dict:
+    return {k: v.to(device, non_blocking=True) for k, v in b.items()}
+
+
+@torch.no_grad()
+def predict(model: Ranker, batches: list[dict], device) -> pl.DataFrame:
+    model.eval()
+    fid, uid, item, score, tgt = [], [], [], [], []
+    for b in batches:
+        d = to_device(b, device)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            s = model(d)
+        m = b["c_mask"]
+        s = s.float().cpu()[m].numpy()
+        n = m.sum(1).numpy()
+        fid.append(np.repeat(b["feed_id"].numpy(), n))
+        uid.append(np.repeat(b["user_id"].numpy(), n))
+        item.append(b["item_id"][m].numpy())
+        score.append(s)
+        if "y" in b:
+            tgt.append(b["y"][m].numpy().astype(np.int8))
+    df = {"feed_id": np.concatenate(fid), "user_id": np.concatenate(uid), "item_id": np.concatenate(item),
+          "score": np.concatenate(score)}
+    if tgt:
+        df["target"] = np.concatenate(tgt)
+    return pl.DataFrame(df)
+
+
+def val_metrics(df: pl.DataFrame) -> dict:
+    # same user split as train_gbdt, so the numbers are directly comparable with cb_v1
+    half = (df["user_id"].hash(seed=17) % 2 == 0).to_numpy()
+    f, s, y = df["feed_id"].to_numpy(), df["score"].to_numpy(), df["target"].to_numpy()
+    return {"val_A": ndcg(f[half], s[half], y[half]), "val_B": ndcg(f[~half], s[~half], y[~half]), "val_all": ndcg(f, s, y)}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--name", required=True)
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--set", nargs="*", default=[])
+    ap.add_argument("--resume", action="store_true")
+    a = ap.parse_args()
+    cfg = json.load(open(a.config))
+    for kv in a.set:
+        k, v = kv.split("=")
+        cfg[k] = json.loads(v)
+
+    torch.manual_seed(cfg["seed"])
+    np.random.seed(cfg["seed"])
+    torch.set_float32_matmul_precision("high")
+    device = torch.device("cuda")
+    out = WORK_DIR.parent / "runs" / a.name
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "config.json").write_text(json.dumps(cfg, indent=2))
+
+    model = Ranker(cfg).to(device)
+    print("params", sum(p.numel() for p in model.parameters()), flush=True)
+    ema = copy.deepcopy(model).eval().requires_grad_(False)
+    decay_p = [p for p in model.parameters() if p.ndim >= 2]
+    other_p = [p for p in model.parameters() if p.ndim < 2]
+    opt = torch.optim.AdamW([{"params": decay_p, "weight_decay": cfg["weight_decay"]},
+                             {"params": other_p, "weight_decay": 0.0}], lr=cfg["lr"], fused=True)
+
+    step, best = 0, -1.0
+    if a.resume and (out / "last.pt").exists():
+        ck = torch.load(out / "last.pt", map_location=device)
+        model.load_state_dict(ck["model"]); ema.load_state_dict(ck["ema"]); opt.load_state_dict(ck["opt"])
+        step, best = ck["step"], ck["best"]
+        print(f"resumed at step {step}, best {best:.5f}", flush=True)
+
+    t0 = time.time()
+    va = eval_batches("val", cfg["max_hist"])
+    print(f"val batches {len(va)} in {time.time() - t0:.0f}s", flush=True)
+
+    def lr_at(s: int) -> float:
+        if s < cfg["warmup_steps"]:
+            return cfg["lr"] * (s + 1) / cfg["warmup_steps"]
+        t = (s - cfg["warmup_steps"]) / max(1, cfg["max_steps"] - cfg["warmup_steps"])
+        return cfg["lr"] * (0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * min(t, 1.0))))
+
+    stream = TrainStream("train", cfg["batch_size"], cfg["max_hist"], cfg["max_cands"], cfg["seed"], start_epoch=step)
+    loader = DataLoader(stream, batch_size=None, num_workers=cfg["workers"], pin_memory=True, prefetch_factor=4,
+                        persistent_workers=True, multiprocessing_context="spawn")  # polars deadlocks after fork
+    log = open(out / "log.jsonl", "a")
+    t_log, loss_sum, n_sum, feeds = time.time(), 0.0, 0, 0
+    model.train()
+    for b in loader:
+        if step >= cfg["max_steps"]:
+            break
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step)
+        d = to_device(b, device)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            s = model.train_logits(d)
+        loss = listwise_loss(s, d["y"], d["c_mask"])
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
+        opt.step()
+        with torch.no_grad():
+            dec = min(cfg["ema_decay"], (step + 1) / (step + 10))
+            for pe, pm in zip(ema.parameters(), model.parameters()):
+                pe.lerp_(pm, 1 - dec)
+        step += 1
+        loss_sum += loss.item(); n_sum += 1; feeds += d["y"].shape[0]
+
+        if step % cfg["log_every"] == 0:
+            dt = time.time() - t_log
+            rec = {"step": step, "loss": loss_sum / n_sum, "lr": lr_at(step), "feeds_per_s": feeds / dt,
+                   "vram_gb": torch.cuda.max_memory_allocated() / 2**30, "elapsed": time.time() - t0}
+            print(json.dumps({k: round(v, 4) for k, v in rec.items()}), flush=True)
+            log.write(json.dumps(rec) + "\n"); log.flush()
+            t_log, loss_sum, n_sum, feeds = time.time(), 0.0, 0, 0
+
+        if step % cfg["eval_every"] == 0 or step == cfg["max_steps"]:
+            m = val_metrics(predict(ema, va, device))
+            m.update(step=step, elapsed=time.time() - t0)
+            print("EVAL", json.dumps({k: round(v, 5) for k, v in m.items()}), flush=True)
+            log.write(json.dumps({"eval": m}) + "\n"); log.flush()
+            if m["val_A"] > best:
+                best = m["val_A"]
+                torch.save({"ema": ema.state_dict(), "cfg": cfg, "step": step, "metrics": m}, out / "best.pt")
+            torch.save({"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
+                        "step": step, "best": best, "cfg": cfg}, out / "last.pt")
+            model.train()
+            t_log = time.time()
+
+    ck = torch.load(out / "best.pt", map_location=device)
+    ema.load_state_dict(ck["ema"])
+    print("best step", ck["step"], ck["metrics"], flush=True)
+    vp = predict(ema, va, device)
+    vp.select("feed_id", "item_id", "target", "score").write_parquet(out / "oof_val.parquet")
+    del va
+    te = predict(ema, eval_batches("test", cfg["max_hist"]), device)
+    te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
+    (out / "run.json").write_text(json.dumps({"config": cfg, "metrics": ck["metrics"], "best_step": ck["step"]}, indent=2))
+    print(f"DONE in {time.time() - t0:.0f}s -> {out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,228 @@
+"""Listwise transformer ranker: history encoder + candidates that attend to history and to each other.
+
+Hand-crafted similarity features are computed on the GPU from raw embeddings and fed through periodic numeric
+embeddings. `pos` is modelled as an additive logit (PAL) during training and dropped at inference.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+N_CAT = 54
+N_TYPE = 11
+N_SRC = 31
+RANK_COLS = 13  # the first RANK_COLS numeric columns also get a within-feed rank
+Z_COLS = 46     # the first Z_COLS numeric columns (all but feed-level ones) also get a within-feed z-score
+N_BASE = 49
+
+
+def _masked_max(s: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+    """Max of s[B,C,H] over H where m[B,H]; 0 where nothing is valid."""
+    v = s.masked_fill(~m[:, None, :], -2.0).amax(-1)
+    return v.masked_fill(v <= -2.0, 0.0)
+
+
+def _feed_stats(x: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Within-feed z-score and percentile rank of x[B,C,K] over valid candidates."""
+    m = mask[..., None]
+    n = m.sum(1, keepdim=True).clamp(min=1)
+    mean = (x * m).sum(1, keepdim=True) / n
+    var = (((x - mean) * m) ** 2).sum(1, keepdim=True) / n
+    z = (x - mean) / (var.sqrt() + 1e-6) * m
+    return z.clamp(-5, 5), n
+
+
+@torch.no_grad()
+@torch.autocast("cuda", enabled=False)  # cosines need float32: bf16 keeps only ~3 significant digits
+def numeric_features(b: dict) -> torch.Tensor:
+    """Candidate numeric features [B,C,K]; all finite, padding rows are zero."""
+    c_m, h_m = b["c_mask"], b["h_mask"]
+    c = F.normalize(b["c_emb"].float(), dim=-1)
+    h = F.normalize(b["h_emb"].float(), dim=-1)
+    u = F.normalize(b["user"].float(), dim=-1)
+    hv = h_m & ~b["h_miss"]
+    H = h.shape[1]
+    idx = torch.arange(H, device=h.device)
+    S = c @ h.transpose(1, 2)
+    u_cos = (c * u[:, None, :]).sum(-1)
+
+    s_max = _masked_max(S, hv)
+    n_valid = hv.sum(-1, keepdim=True).clamp(min=1)
+    s_mean = (S * hv[:, None, :]).sum(-1) / n_valid
+    k = min(5, H)
+    top = S.masked_fill(~hv[:, None, :], -2.0).topk(k, dim=-1).values
+    top_ok = top > -2.0
+    s_top5 = (top * top_ok).sum(-1) / top_ok.sum(-1).clamp(min=1)
+    first = hv.float().argmax(-1)
+    s_last1 = S.gather(2, first[:, None, None].expand(-1, S.shape[1], 1)).squeeze(-1) * hv.any(-1, keepdim=True)
+    s_max10 = _masked_max(S, hv & (idx < 10))
+    s_max50 = _masked_max(S, hv & (idx < 50))
+    w = (0.95 ** idx.float()) * hv
+    s_decay = (S * w[:, None, :]).sum(-1) / w.sum(-1, keepdim=True).clamp(min=1e-6)
+    s_argmax = (S.masked_fill(~hv[:, None, :], -2.0).argmax(-1).float() + 1).log() / 5.6
+    s_type = [_masked_max(S, hv & (b["h_type"] == t)) for t in range(1, 11)]
+    src = b["h_src"]
+    s_src = [_masked_max(S, hv & (src == g)) for g in (0, 1, 2, 3)] + [_masked_max(S, hv & (src > 3))]
+
+    eq_cc = (b["c_cat"][:, :, None] == b["c_cat"][:, None, :]) & c_m[:, :, None] & c_m[:, None, :]
+    n_c = c_m.sum(-1, keepdim=True).float()
+    eye = torch.eye(c.shape[1], device=c.device)[None]
+    CC = c @ c.transpose(1, 2)
+    vm = c_m & ~b["c_miss"]
+    c_maxsim = _masked_max(CC - 2.0 * eye, vm)  # -2 on the diagonal excludes self
+    c_central = ((CC * (1 - eye)) * vm[:, None, :]).sum(-1) / (vm.sum(-1, keepdim=True).float() - 1).clamp(min=1)
+
+    eq = (b["c_cat"][:, :, None] == b["h_cat"][:, None, :]) & h_m[:, None, :]
+    cat_cnt = eq.sum(-1).float()
+    cat_cnt20 = eq[:, :, :20].sum(-1).float()
+    h_len = h_m.sum(-1, keepdim=True).float()
+    cat_share = cat_cnt / h_len.clamp(min=1)
+    has = eq.any(-1)
+    cat_first = torch.where(has, eq.float().argmax(-1).float(), torch.full_like(cat_cnt, 300.0))
+    cat_type = [(eq & (b["h_type"] == t)[:, None, :]).sum(-1).float() for t in range(1, 11)]
+    feed_cat = eq_cc.sum(-1).float()
+
+    # order matters: the first RANK_COLS get rank + z, the first Z_COLS get z, the last 3 are feed-level
+    cols = [b["f"][..., i] for i in range(5)] + [u_cos, s_max, s_mean, s_top5, s_decay, s_last1, s_max10,
+                                                 (1 + cat_cnt).log()]
+    cols += [s_max50, c_central, c_maxsim, (1 + cat_cnt20).log(), cat_share, (1 + cat_first).log(),
+             (1 + feed_cat).log(), s_argmax] + s_type + s_src + [(1 + x).log() for x in cat_type]
+    cols += [(1 + n_c).log().expand_as(s_max), (1 + h_len).log().expand_as(s_max), b["c_miss"].float()]
+    x = torch.stack(cols, dim=-1) * c_m[..., None]
+
+    z, n = _feed_stats(x[..., :Z_COLS], c_m)
+    # average rank: argsort would break ties by candidate order, and in train that order IS `pos`
+    r_in = x[..., :RANK_COLS]
+    valid = c_m[:, None, :, None]
+    below = ((r_in[:, :, None, :] > r_in[:, None, :, :]) & valid).sum(2).float()
+    equal = ((r_in[:, :, None, :] == r_in[:, None, :, :]) & valid).sum(2).float()
+    r = ((below + 0.5 * (equal - 1)) / (n - 1).clamp(min=1) * c_m[..., None]).clamp(0, 1)
+    return torch.cat([x, z, r], dim=-1)
+
+
+class PeriodicNumeric(nn.Module):
+    """Per-column periodic embedding (learned frequencies) + linear, projected to d."""
+
+    def __init__(self, k: int, d: int, n_freq: int = 8, e: int = 8, sigma: float = 0.5):
+        super().__init__()
+        self.freq = nn.Parameter(torch.randn(k, n_freq) * sigma)
+        self.w = nn.Parameter(torch.empty(k, 2 * n_freq + 1, e))
+        nn.init.kaiming_uniform_(self.w)
+        self.b = nn.Parameter(torch.zeros(k, e))
+        self.proj = nn.Linear(k * e, d)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a = 6.2831853 * x[..., None] * self.freq
+        phi = torch.cat([a.sin(), a.cos(), x[..., None]], dim=-1)
+        out = F.gelu(torch.einsum("...kf,kfe->...ke", phi, self.w) + self.b)
+        return self.proj(out.flatten(-2))
+
+
+class Attn(nn.Module):
+    def __init__(self, d: int, heads: int, dropout: float):
+        super().__init__()
+        self.h, self.dropout = heads, dropout
+        self.q, self.kv = nn.Linear(d, d, bias=False), nn.Linear(d, 2 * d, bias=False)
+        self.out = nn.Linear(d, d)
+
+    def forward(self, x: torch.Tensor, mem: torch.Tensor, mem_mask: torch.Tensor) -> torch.Tensor:
+        b, n, d = x.shape
+        q = self.q(x).view(b, n, self.h, -1).transpose(1, 2)
+        k, v = self.kv(mem).chunk(2, dim=-1)
+        k = k.view(b, mem.shape[1], self.h, -1).transpose(1, 2)
+        v = v.view(b, mem.shape[1], self.h, -1).transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mem_mask[:, None, None, :],
+                                           dropout_p=self.dropout if self.training else 0.0)
+        return self.out(y.transpose(1, 2).reshape(b, n, d))
+
+
+class FFN(nn.Sequential):
+    def __init__(self, d: int, dropout: float):
+        super().__init__(nn.Linear(d, 2 * d), nn.GELU(), nn.Dropout(dropout), nn.Linear(2 * d, d), nn.Dropout(dropout))
+
+
+class HistBlock(nn.Module):
+    def __init__(self, d: int, heads: int, dropout: float):
+        super().__init__()
+        self.n1, self.a, self.n2, self.f = nn.LayerNorm(d), Attn(d, heads, dropout), nn.LayerNorm(d), FFN(d, dropout)
+
+    def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        y = self.n1(h)
+        h = h + self.a(y, y, m)
+        return h + self.f(self.n2(h))
+
+
+class CandBlock(nn.Module):
+    def __init__(self, d: int, heads: int, dropout: float):
+        super().__init__()
+        self.n1, self.nm, self.cross = nn.LayerNorm(d), nn.LayerNorm(d), Attn(d, heads, dropout)
+        self.n2, self.self_a = nn.LayerNorm(d), Attn(d, heads, dropout)
+        self.n3, self.f = nn.LayerNorm(d), FFN(d, dropout)
+
+    def forward(self, c, c_m, h, h_m):
+        c = c + self.cross(self.n1(c), self.nm(h), h_m)
+        y = self.n2(c)
+        c = c + self.self_a(y, y, c_m)
+        return c + self.f(self.n3(c))
+
+
+class Ranker(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        d, heads, dr = cfg["d"], cfg["heads"], cfg["dropout"]
+        self.hist_tokens = cfg["hist_tokens"]
+        self.num = PeriodicNumeric(N_BASE + Z_COLS + RANK_COLS, d)
+        self.c_emb = nn.Linear(128, d)
+        self.h_emb = nn.Linear(128, d)
+        self.u_emb = nn.Linear(128, d)
+        self.cat = nn.Embedding(N_CAT, d)
+        self.ev_type = nn.Embedding(N_TYPE, d)
+        self.src = nn.Embedding(N_SRC, d)
+        self.h_pos = nn.Embedding(self.hist_tokens, d)
+        self.h_blocks = nn.ModuleList(HistBlock(d, heads, dr) for _ in range(cfg["hist_layers"]))
+        self.c_blocks = nn.ModuleList(CandBlock(d, heads, dr) for _ in range(cfg["cand_layers"]))
+        self.norm = nn.LayerNorm(d)
+        self.head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(dr), nn.Linear(d, 1))
+        self.pal = nn.Embedding(300, 1) if cfg["use_pal"] else None
+        if self.pal is not None:
+            nn.init.zeros_(self.pal.weight)
+
+    def forward(self, b: dict) -> torch.Tensor:
+        x = numeric_features(b)
+        c0 = self.num(x) + self.c_emb(F.normalize(b["c_emb"].float(), dim=-1) * 8) + self.cat(b["c_cat"])
+        n = self.hist_tokens
+        h_m = b["h_mask"][:, :n]
+        he = F.normalize(b["h_emb"][:, :n].float(), dim=-1) * 8
+        h = (self.h_emb(he) + self.ev_type(b["h_type"][:, :n]) + self.src(b["h_src"][:, :n]) +
+             self.cat(b["h_cat"][:, :n]) + self.h_pos(torch.arange(h_m.shape[1], device=he.device)))
+        # the user token is always valid, so attention never sees an all-masked memory
+        u = self.u_emb(F.normalize(b["user"].float(), dim=-1) * 8)[:, None, :]
+        h = torch.cat([u, h], dim=1)
+        h_m = torch.cat([torch.ones_like(h_m[:, :1]), h_m], dim=1)
+        for blk in self.h_blocks:
+            h = blk(h, h_m)
+        c = c0
+        for blk in self.c_blocks:
+            c = blk(c, b["c_mask"], h, h_m)
+        return self.head(torch.cat([self.norm(c), c0], dim=-1)).squeeze(-1)
+
+    def train_logits(self, b: dict) -> torch.Tensor:
+        s = self(b)
+        if self.pal is not None:
+            s = s + self.pal(b["pos"]).squeeze(-1)
+        return s
+
+
+def listwise_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """ListMLE truncated to the positives: each positive must beat all not-yet-picked candidates. Mean per feed."""
+    s = s.float().masked_fill(~mask, -1e4)
+    key = (y > 0).float() * 2 + torch.rand_like(s)      # positives first, random order among ties
+    key = key.masked_fill(~mask, -1.0)
+    order = key.argsort(dim=1, descending=True)
+    ss = s.gather(1, order)
+    is_pos = (y > 0).gather(1, order) & mask.gather(1, order)
+    log_den = ss.flip(1).logcumsumexp(1).flip(1)
+    nll = (log_den - ss) * is_pos
+    return (nll.sum(1) / is_pos.sum(1).clamp(min=1)).mean()
