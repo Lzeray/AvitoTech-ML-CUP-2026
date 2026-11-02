@@ -21,6 +21,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from avito.data import WORK_DIR, item_embeddings, part_files
+from avito.meta_weights import MetaWeights
 from avito.metric import ndcg
 from avito.nn_data import Part, TrainStream, collate, eval_batches
 from avito.nn_model import Ranker, rank_loss, train_loss_inputs
@@ -130,7 +131,9 @@ def main() -> None:
     log = open(out / "log.jsonl", "a")
     t_log, loss_sum, n_sum, feeds = time.time(), 0.0, 0, 0
     val_frac = cfg.get("val_frac", 0.0)
-    vs = val_stream(cfg, cfg["seed"]) if val_frac else None
+    meta_every = cfg.get("meta_every", 0)
+    vs = val_stream(cfg, cfg["seed"]) if val_frac or meta_every else None
+    meta = MetaWeights(cfg["meta_lr"], device) if meta_every else None
     mix_rng = np.random.default_rng(cfg["seed"])
     model.train()
     for b in loader:
@@ -145,6 +148,8 @@ def main() -> None:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             s = model(d) if is_val else model.train_logits(d)  # val feeds are randomized: nothing for PAL to explain
         loss_mask, loss_w = (d["c_mask"], None) if is_val else train_loss_inputs(d, cfg)
+        if meta is not None:
+            loss_w = meta.weights(d["pos"])
         loss = rank_loss(s, d["y"], loss_mask, loss_w, cfg)
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -156,12 +161,17 @@ def main() -> None:
                 pe.lerp_(pm, 1 - dec)
         step += 1
         loss_sum += loss.item(); n_sum += 1; feeds += d["y"].shape[0]
+        if meta is not None and step % meta_every == 0:
+            meta.update(meta.similarities(model, d, to_device(next(vs), device), cfg))
 
         if step % cfg["log_every"] == 0:
             dt = time.time() - t_log
             rec = {"step": step, "loss": loss_sum / n_sum, "lr": lr_at(step), "feeds_per_s": feeds / dt,
                    "vram_gb": torch.cuda.max_memory_allocated() / 2**30, "elapsed": time.time() - t0}
             print(json.dumps({k: round(v, 4) for k, v in rec.items()}), flush=True)
+            if meta is not None:
+                rec["meta_w"] = meta.log_w.exp().tolist()
+                print("meta_w", [round(x, 2) for x in rec["meta_w"]], flush=True)
             log.write(json.dumps(rec) + "\n"); log.flush()
             t_log, loss_sum, n_sum, feeds = time.time(), 0.0, 0, 0
 
@@ -171,7 +181,7 @@ def main() -> None:
             print("EVAL", json.dumps({k: round(v, 5) for k, v in m.items()}), flush=True)
             log.write(json.dumps({"eval": m}) + "\n"); log.flush()
             # when val feeds are trained on, val_A is not a clean selection signal: keep the last checkpoint instead
-            if val_frac or m["val_A"] > best:
+            if val_frac or meta is not None or m["val_A"] > best:
                 best = m["val_A"]
                 torch.save({"ema": ema.state_dict(), "cfg": cfg, "step": step, "metrics": m}, out / "best.pt")
             torch.save({"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),

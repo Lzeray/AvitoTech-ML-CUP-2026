@@ -134,3 +134,35 @@ def test_lambda_loss_gradient_pushes_the_positive_up():
     s = torch.tensor([[0.0, 1.0, 2.0]], requires_grad=True)
     lambda_loss(s, torch.tensor([[1.0, 0.0, 0.0]]), torch.ones(1, 3, dtype=torch.bool)).backward()
     assert s.grad[0, 0] < 0 < s.grad[0, 2]
+
+
+def test_meta_buckets_and_update_keep_ratios_bounded():
+    from avito.meta_weights import N_BUCKETS, MetaWeights, bucketize
+
+    assert bucketize(torch.tensor([0, 1, 2, 3, 4, 127, 128, 299])).tolist() == [0, 1, 2, 2, 3, 7, 8, 8]
+    m = MetaWeights(lr=10.0, device="cpu")
+    sim = torch.zeros(N_BUCKETS)
+    sim[0] = 1.0
+    for _ in range(100):
+        m.update(sim)
+    w = m.weights(torch.tensor([0, 200]))
+    assert w[0] > w[1] and w.max() <= 20.0 + 1e-3
+
+
+def test_meta_similarities_run_end_to_end():
+    from avito.meta_weights import N_BUCKETS, MetaWeights
+
+    cfg = dict(d=32, heads=2, dropout=0.0, hist_tokens=8, hist_layers=1, cand_layers=1, use_pal=True)
+    model = Ranker(cfg)
+    d = batch()
+    d["y"] = (d["pos"] % 3 == 0).float() * d["c_mask"]
+    with torch.autocast("cpu", enabled=False):
+        import avito.meta_weights as mw
+
+        real = torch.autocast
+        mw.torch.autocast = lambda *a, **k: real("cpu", enabled=False)
+        try:
+            sim = MetaWeights(0.1, "cpu").similarities(model, d, d, cfg)
+        finally:
+            mw.torch.autocast = real
+    assert sim.shape == (N_BUCKETS,) and torch.isfinite(sim).all() and sim.abs().sum() > 0
