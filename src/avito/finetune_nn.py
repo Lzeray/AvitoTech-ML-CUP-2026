@@ -1,0 +1,144 @@
+"""Fine-tune a train-stream checkpoint on val, whose feeds are randomized exactly like test. K-fold by user.
+
+Every epoch is scored out-of-fold, so the curve shows whether val feeds add anything on top of the train stream.
+With --predict-test the model is then refit on the whole val for the best epoch count and predicts test.
+
+    python -m avito.finetune_nn --run nn_v1 --name nn_v1_ft --lr 1e-4 --epochs 6 [--predict-test]
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("POLARS_MAX_THREADS", "4")
+
+import argparse
+import copy
+import json
+import time
+
+import numpy as np
+import polars as pl
+import torch
+
+from avito.data import WORK_DIR, item_embeddings, part_files
+from avito.metric import ndcg
+from avito.nn_data import Part, collate, eval_batches
+from avito.nn_model import Ranker, listwise_loss
+from avito.train_nn import predict, to_device
+
+
+def user_folds(user_id: np.ndarray, folds: int, seed: int) -> np.ndarray:
+    return (pl.Series(user_id).hash(seed=seed) % folds).to_numpy().astype(np.int64)
+
+
+def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.ndarray], a, device, seed: int):
+    """Yield the EMA model after each epoch, training on the feeds selected by `keep` (one bool mask per part)."""
+    rng = np.random.default_rng(seed)
+    torch.manual_seed(seed)
+    model = Ranker(cfg).to(device)
+    model.load_state_dict(state)
+    ema = copy.deepcopy(model).eval().requires_grad_(False)
+    params = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=cfg["weight_decay"], fused=True)
+    step = 0
+    for _ in range(a.epochs):
+        chunks = []
+        for i, m in enumerate(keep):
+            ids = rng.permutation(np.flatnonzero(m))
+            chunks += [(i, ids[s:s + a.batch_size]) for s in range(0, len(ids), a.batch_size)]
+        model.train()
+        for j in rng.permutation(len(chunks)):
+            i, ids = chunks[j]
+            d = to_device(collate(parts[i], ids, mm, cfg["max_cands"], rng), device)
+            for g in opt.param_groups:
+                g["lr"] = a.lr * min(1.0, (step + 1) / a.warmup)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                s = model(d)  # no PAL: val feeds are randomized, position carries no bias to explain away
+            loss = listwise_loss(s, d["y"], d["c_mask"])
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, cfg["grad_clip"])
+            opt.step()
+            with torch.no_grad():
+                dec = min(a.ema, (step + 1) / (step + 10))
+                for pe, pm in zip(ema.parameters(), model.parameters()):
+                    pe.lerp_(pm, 1 - dec)
+            step += 1
+        yield ema
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", required=True, help="run dir with best.pt to start from")
+    ap.add_argument("--name", required=True)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--epochs", type=int, default=6)
+    ap.add_argument("--folds", type=int, default=5)
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--warmup", type=int, default=50)
+    ap.add_argument("--ema", type=float, default=0.99)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--predict-test", action="store_true")
+    a = ap.parse_args()
+
+    torch.set_num_threads(4)
+    torch.set_float32_matmul_precision("high")
+    device = torch.device("cuda")
+    runs = WORK_DIR.parent / "runs"
+    out = runs / a.name
+    out.mkdir(parents=True, exist_ok=True)
+    ck = torch.load(runs / a.run / "best.pt", map_location=device)
+    cfg, state = ck["cfg"], ck["ema"]
+
+    t0 = time.time()
+    va = eval_batches("val", cfg["max_hist"])
+    parts = [Part(f, cfg["max_hist"]) for f in part_files("val")]
+    mm = item_embeddings("val")
+    part_folds = [user_folds(p.user_id, a.folds, a.seed) for p in parts]
+
+    base = Ranker(cfg).to(device)
+    base.load_state_dict(state)
+    df = predict(base, va, device)
+    del base
+    fid, tgt = df["feed_id"].to_numpy(), df["target"].to_numpy()
+    row_fold = user_folds(df["user_id"].to_numpy(), a.folds, a.seed)
+    base_ndcg = ndcg(fid, df["score"].to_numpy(), tgt)
+    print(f"start {a.run} step {ck['step']}: val NDCG {base_ndcg:.5f}", flush=True)
+
+    log = open(out / "log.jsonl", "a")
+    oof = np.zeros((a.epochs, df.height), dtype=np.float32)
+    for k in range(a.folds):
+        keep = [f != k for f in part_folds]
+        mask = row_fold == k
+        f_base = ndcg(fid[mask], df["score"].to_numpy()[mask], tgt[mask])
+        for e, ema in enumerate(train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + k)):
+            s = predict(ema, va, device)["score"].to_numpy()
+            oof[e, mask] = s[mask]
+            rec = {"fold": k, "epoch": e + 1, "ndcg": ndcg(fid[mask], s[mask], tgt[mask]), "base": f_base,
+                   "elapsed": time.time() - t0}
+            print(json.dumps({x: round(v, 5) for x, v in rec.items()}), flush=True)
+            log.write(json.dumps(rec) + "\n")
+            log.flush()
+
+    curve = [ndcg(fid, oof[e], tgt) for e in range(a.epochs)]
+    best = int(np.argmax(curve))
+    print("OOF by epoch", [round(c, 5) for c in curve], f"(start {base_ndcg:.5f})", flush=True)
+    df.select("feed_id", "item_id", "target").with_columns(score=pl.Series(oof[best])).write_parquet(out / "oof_val.parquet")
+
+    if a.predict_test:
+        keep = [np.ones(p.n, dtype=bool) for p in parts]
+        a.epochs = best + 1
+        for ema in train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + a.folds):
+            pass
+        del va
+        te = predict(ema, eval_batches("test", cfg["max_hist"]), device)
+        te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
+
+    (out / "run.json").write_text(json.dumps({"args": vars(a), "start": a.run, "start_ndcg": base_ndcg, "oof_by_epoch": curve,
+                                              "best_epoch": best + 1, "val_all": curve[best]}, indent=2))
+    print(f"DONE in {time.time() - t0:.0f}s best epoch {best + 1} OOF {curve[best]:.5f} (start {base_ndcg:.5f})", flush=True)
+
+
+if __name__ == "__main__":
+    main()
