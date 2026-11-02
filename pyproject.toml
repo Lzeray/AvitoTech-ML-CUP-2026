@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Avito ML Cup 2026 — personal feed ranking"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "lightgbm>=4.5",
     "numpy>=2.0",
     "polars>=1.20",
     "pyarrow>=18",

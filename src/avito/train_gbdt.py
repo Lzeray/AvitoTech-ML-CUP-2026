@@ -78,16 +78,20 @@ def main() -> None:
         loss_function=a.loss, eval_metric="NDCG:type=Base", iterations=a.iters, learning_rate=a.lr, depth=a.depth,
         l2_leaf_reg=5, task_type="GPU", devices="0", gpu_ram_part=0.85, border_count=128, random_seed=42,
         max_ctr_complexity=1, boosting_type="Plain",
-        od_type="Iter", od_wait=300, use_best_model=True, verbose=200, allow_writing_files=False,
+        od_type="Iter", od_wait=300, use_best_model=True, verbose=200, metric_period=25, allow_writing_files=False,
     )
-    model.fit(to_pool(tr, feats, None), eval_set=to_pool(va_a, feats, pos_es))
+    train_pool = to_pool(tr, feats, None)
+    del tr
+    model.fit(train_pool, eval_set=to_pool(va_a, feats, pos_es))
+    del train_pool
+    model.save_model(str(out / "model.cbm"))
     print(f"trained {model.tree_count_} trees in {time.time() - t0:.0f}s", flush=True)
 
     def score(df: pl.DataFrame, pos_const: float | None) -> np.ndarray:
         return model.predict(to_pool(df, feats, pos_const, with_label=False))
 
     res: dict[str, float] = {}
-    consts = [None] if a.no_pos else [0.0, 5.0, 20.0, 60.0, 150.0]
+    consts = [None] if a.no_pos else [5.0, 10.0, 20.0, 30.0, 45.0]
     for c in consts:
         for nm, df in (("A", va_a), ("B", va_b), ("all", va)):
             res[f"val_{nm}_pos{c}"] = ndcg(df["feed_id"].to_numpy(), score(df, c), df["target"].to_numpy())
@@ -97,14 +101,13 @@ def main() -> None:
     res["best_pos_const"] = best_c if best_c is not None else -1
     res["val_B_best"] = res[f"val_B_pos{best_c}"]
 
-    imp = sorted(zip(feats, model.get_feature_importance()), key=lambda x: -x[1])
-    print("top features:", [(f, round(v, 2)) for f, v in imp[:25]], flush=True)
-
     va_pred = va.select("feed_id", "item_id", "target").with_columns(score=pl.Series(score(va, best_c)))
     va_pred.write_parquet(out / "oof_val.parquet")
     te_pred = te.select("feed_id", "item_id").with_columns(score=pl.Series(score(te, best_c), dtype=pl.Float32))
     te_pred.write_parquet(out / "pred_test.parquet")
-    model.save_model(str(out / "model.cbm"))
+
+    imp = sorted(zip(feats, model.get_feature_importance(type="PredictionValuesChange")), key=lambda x: -x[1])
+    print("top features:", [(f, round(v, 2)) for f, v in imp[:25]], flush=True)
     (out / "run.json").write_text(json.dumps({"args": vars(a), "features": feats, "metrics": res,
                                               "trees": model.tree_count_,
                                               "importance": [(f, float(v)) for f, v in imp]}, indent=2))
