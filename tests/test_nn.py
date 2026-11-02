@@ -96,7 +96,10 @@ def test_train_loss_inputs_defaults_keep_the_old_loss():
     s = torch.rand(d["y"].shape)
     mask, w = train_loss_inputs(d, {})
     assert mask is d["c_mask"] and w is None
-    assert listwise_loss(s, d["y"], mask, w) == listwise_loss(s, d["y"], d["c_mask"])
+    torch.manual_seed(0)  # the loss orders tied positives at random
+    new = listwise_loss(s, d["y"], mask, w)
+    torch.manual_seed(0)
+    assert new == listwise_loss(s, d["y"], d["c_mask"])
 
 
 def test_neg_tail_drops_only_negatives_far_below_the_last_positive():
