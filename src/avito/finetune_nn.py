@@ -3,7 +3,7 @@
 Every epoch is scored out-of-fold, so the curve shows whether val feeds add anything on top of the train stream.
 With --predict-test the model is then refit on the whole val for the best epoch count and predicts test.
 
-    python -m avito.finetune_nn --run nn_v1 --name nn_v1_ft --lr 1e-4 --epochs 6 [--predict-test]
+    python -m avito.finetune_nn --run nn_v1 --name nn_v1_ft --lr 1e-4 --epochs 6 [--predict-test | --refit-only]
 """
 
 from __future__ import annotations
@@ -68,6 +68,14 @@ def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.nd
         yield ema
 
 
+def refit_and_predict(state: dict, cfg: dict, parts: list[Part], mm, a, device, out) -> None:
+    keep = [np.ones(p.n, dtype=bool) for p in parts]
+    for ema in train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + a.folds):
+        pass
+    te = predict(ema, eval_batches("test", cfg["max_hist"]), device)
+    te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True, help="run dir with best.pt to start from")
@@ -80,6 +88,7 @@ def main() -> None:
     ap.add_argument("--ema", type=float, default=0.99)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--predict-test", action="store_true")
+    ap.add_argument("--refit-only", action="store_true", help="skip CV: refit on all of val for --epochs and predict test")
     a = ap.parse_args()
 
     torch.set_num_threads(4)
@@ -106,6 +115,11 @@ def main() -> None:
     base_ndcg = ndcg(fid, df["score"].to_numpy(), tgt)
     print(f"start {a.run} step {ck['step']}: val NDCG {base_ndcg:.5f}", flush=True)
 
+    if a.refit_only:
+        refit_and_predict(state, cfg, parts, mm, a, device, out)
+        print(f"DONE refit {a.epochs} epochs in {time.time() - t0:.0f}s", flush=True)
+        return
+
     log = open(out / "log.jsonl", "a")
     oof = np.zeros((a.epochs, df.height), dtype=np.float32)
     for k in range(a.folds):
@@ -127,13 +141,8 @@ def main() -> None:
     df.select("feed_id", "item_id", "target").with_columns(score=pl.Series(oof[best])).write_parquet(out / "oof_val.parquet")
 
     if a.predict_test:
-        keep = [np.ones(p.n, dtype=bool) for p in parts]
         a.epochs = best + 1
-        for ema in train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + a.folds):
-            pass
-        del va
-        te = predict(ema, eval_batches("test", cfg["max_hist"]), device)
-        te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
+        refit_and_predict(state, cfg, parts, mm, a, device, out)
 
     (out / "run.json").write_text(json.dumps({"args": vars(a), "start": a.run, "start_ndcg": base_ndcg, "oof_by_epoch": curve,
                                               "best_epoch": best + 1, "val_all": curve[best]}, indent=2))

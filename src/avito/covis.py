@@ -1,11 +1,12 @@
-"""Collaborative user x candidate features built from train only, so they contain no future information.
+"""Collaborative user x candidate features built from earlier splits only, so they contain no future information.
 
 Two item-item tables over the items that occur in the target split:
-  cv:  co-visitation, pairs of items close to each other in a train history;
-  pos: history item -> candidate that got a positive target in the same train feed.
+  cv:  co-visitation, pairs of items close to each other in a source history;
+  pos: history item -> candidate that got a positive target in the same source feed.
 Each candidate is scored against the newest --top events of its user's history.
 
-    python -m avito.covis --split val --parts 100 --eval nn_v1 cb_v1
+    python -m avito.covis --split val --sources train --parts 0 --eval nn_v1 cb_v1
+    python -m avito.covis --split test --sources train val --parts 0
 """
 
 from __future__ import annotations
@@ -99,6 +100,8 @@ def lookup(keys: np.ndarray, counts: np.ndarray, q: np.ndarray) -> np.ndarray:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="val")
+    ap.add_argument("--sources", nargs="+", default=["train"],
+                    help="splits the tables are built from; must end before --split starts: val<-train, test<-train val")
     ap.add_argument("--parts", type=int, default=100, help="evenly spaced train parts to use; 0 = all")
     ap.add_argument("--window", type=int, default=5)
     ap.add_argument("--top", type=int, default=64)
@@ -120,7 +123,7 @@ def main() -> None:
     print(f"universe {n} items, lut {lut.nbytes / 2**30:.2f} GB", flush=True)
     _init(str(lut_path), n, a.window, a.top)
 
-    files = part_files("train")
+    files = [f for src in a.sources for f in part_files(src)]
     if a.parts:
         files = [files[i] for i in np.linspace(0, len(files) - 1, a.parts).round().astype(int)]
     cv_k, cv_c, pos_k, pos_c = [], [], [], []
