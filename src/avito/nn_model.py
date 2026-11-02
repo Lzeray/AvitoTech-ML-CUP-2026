@@ -195,6 +195,7 @@ class Ranker(nn.Module):
         if self.pal is not None:
             nn.init.zeros_(self.pal.weight)
         # the position effect differs by category (val/train positive rate ratio 0.60-0.83), also dropped at inference
+        self.pal_terminal = nn.Parameter(torch.zeros(1)) if cfg.get("pal_terminal") else None
         self.pal_cat = nn.Embedding(N_CAT * N_BUCKETS, 1) if cfg.get("pal_cat") else None
         if self.pal_cat is not None:
             nn.init.zeros_(self.pal_cat.weight)
@@ -224,6 +225,8 @@ class Ranker(nn.Module):
             s = s + self.pal(b["pos"]).squeeze(-1)
         if self.pal_cat is not None:
             s = s + self.pal_cat(b["c_cat"] * N_BUCKETS + bucketize(b["pos"])).squeeze(-1)
+        if self.pal_terminal is not None:
+            s = s + self.pal_terminal * b["terminal"]
         return s
 
 
@@ -233,6 +236,7 @@ def train_loss_inputs(b: dict, cfg: dict) -> tuple[torch.Tensor, torch.Tensor | 
     neg_tail=k: negatives more than k positions below the last positive leave the loss, they were probably never seen.
     The model still sees those candidates, as it does at inference.
     ipw_eta=e: positives are weighted by 1/propensity with propensity ~ (pos+1)^-e, clipped at ipw_clip.
+    terminal_weight=t: weight of the last shown candidate of a long session, a click there is partly a session end.
     """
     mask, w = b["c_mask"], None
     k = cfg.get("neg_tail")
@@ -242,6 +246,10 @@ def train_loss_inputs(b: dict, cfg: dict) -> tuple[torch.Tensor, torch.Tensor | 
     e = cfg.get("ipw_eta")
     if e:
         w = (b["pos"].float() + 1).pow(e).clamp(max=cfg.get("ipw_clip", 10.0))
+    t = cfg.get("terminal_weight")
+    if t is not None:
+        tw = torch.where(b["terminal"], t, 1.0)
+        w = tw if w is None else w * tw
     return mask, w
 
 

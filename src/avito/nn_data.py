@@ -36,6 +36,11 @@ class Part:
             self.h_off = off if self.h_off is None else self.h_off
 
 
+# A session that reached this position usually ends on an interaction: the last shown candidate has CTR ~0.24 against
+# ~0.012 for its neighbours, 10.5% of train positives. Below this position the effect is absent (docs/EDA.md).
+TERMINAL_MIN_POS = 30
+
+
 def _emb(mm: np.memmap, idx: np.ndarray) -> np.ndarray:
     """Embedding rows for indices with -1 = missing -> zeros. Reads in sorted order to be page-cache friendly."""
     uniq, inv = np.unique(np.maximum(idx, 0), return_inverse=True)
@@ -48,9 +53,13 @@ def collate(p: Part, ids: np.ndarray, mm: np.memmap, max_cands: int = 0, rng: np
     """Pad feeds `ids` of part `p`. If max_cands>0, negatives are subsampled and all positives kept (training only)."""
     has_y = "target" in p.c
     sel = []
-    for i in ids:
+    has_pos = "pos" in p.c
+    feed_end = np.zeros(len(ids), dtype=np.int64)  # taken before negatives are subsampled: the last shown candidate may go
+    for n, i in enumerate(ids):
         s, e = p.c_off[i], p.c_off[i + 1]
         r = np.arange(s, e)
+        if has_pos:
+            feed_end[n] = p.c["pos"][s:e].max()
         if max_cands and e - s > max_cands:
             y = p.c["target"][s:e]
             pos, neg = r[y > 0], r[y <= 0]
@@ -114,8 +123,10 @@ def collate(p: Part, ids: np.ndarray, mm: np.memmap, max_cands: int = 0, rng: np
     }
     if has_y:
         out["y"] = torch.from_numpy(cand("target", np.float32))
-    if "pos" in p.c:
-        out["pos"] = torch.from_numpy(cand("pos", np.int64)).clamp(0, 299)
+    if has_pos:
+        raw_pos = cand("pos", np.int64)
+        out["pos"] = torch.from_numpy(raw_pos).clamp(0, 299)
+        out["terminal"] = torch.from_numpy(c_mask & (raw_pos == feed_end[:, None]) & (feed_end[:, None] >= TERMINAL_MIN_POS))
     return out
 
 

@@ -178,3 +178,39 @@ def test_pal_cat_changes_train_logits_only():
         model.pal_cat.weight.fill_(1.0)
         assert torch.equal(model(d), before)
         assert torch.allclose(model.train_logits(d), same + 1.0)
+
+
+def test_terminal_weight_changes_only_the_last_shown_candidate():
+    b = {"c_mask": torch.ones(1, 3, dtype=torch.bool), "pos": torch.tensor([[0, 5, 40]]), "y": torch.tensor([[1.0, 0.0, 1.0]]),
+         "terminal": torch.tensor([[False, False, True]])}
+    _, w = train_loss_inputs(b, {"terminal_weight": 0.0})
+    assert w.tolist() == [[1.0, 1.0, 0.0]]
+    assert train_loss_inputs(b, {})[1] is None
+
+
+def test_zero_terminal_weight_removes_that_positive_from_the_loss():
+    s = torch.tensor([[2.0, 0.0, -1.0]])
+    mask = torch.ones(1, 3, dtype=torch.bool)
+    y = torch.tensor([[1.0, 0.0, 1.0]])
+    w = torch.tensor([[1.0, 1.0, 0.0]])
+    # the order among positives is random, so the other positive may or may not still compete
+    options = [-torch.log_softmax(s, -1)[0, 0].item(), -torch.log_softmax(s[:, :2], -1)[0, 0].item()]
+    for seed in range(6):
+        torch.manual_seed(seed)
+        loss = listwise_loss(s, y, mask, w).item()
+        assert min(abs(loss - x) for x in options) < 1e-5
+
+
+def test_pal_terminal_changes_train_logits_only():
+    cfg = dict(d=32, heads=2, dropout=0.0, hist_tokens=8, hist_layers=1, cand_layers=1, use_pal=True, pal_terminal=True)
+    model = Ranker(cfg).eval()
+    b = batch()
+    b["pos"] = torch.zeros_like(b["c_cat"])
+    b["terminal"] = torch.zeros_like(b["c_mask"])
+    b["terminal"][0, 0] = True
+    with torch.no_grad():
+        model.pal_terminal.fill_(1.5)
+        d = model.train_logits(b) - model(b)
+    assert abs(d[0, 0].item() - 1.5) < 1e-3
+    assert d[0, 1:].abs().max().item() < 1e-3
+
