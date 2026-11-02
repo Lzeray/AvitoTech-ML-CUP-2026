@@ -1,0 +1,17 @@
+# data & artifacts (never commit organizer data or heavy files)
+data/
+runs/
+*.parquet
+*.memmap
+*.cbm
+*.pt
+*.npy
+*.npz
+catboost_info/
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
