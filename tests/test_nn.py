@@ -4,6 +4,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from avito.pretrain_hist import history_task  # noqa: E402
 from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, lambda_loss, listwise_loss, numeric_features, train_loss_inputs  # noqa: E402
 
 CFG = {"d": 16, "heads": 2, "dropout": 0.0, "hist_tokens": 8, "hist_layers": 1, "cand_layers": 1, "use_pal": True}
@@ -213,4 +214,42 @@ def test_pal_terminal_changes_train_logits_only():
         d = model.train_logits(b) - model(b)
     assert abs(d[0, 0].item() - 1.5) < 1e-3
     assert d[0, 1:].abs().max().item() < 1e-3
+
+
+def _task_batch():
+    b = batch(b=4, c=6, h=30)
+    b["h_mask"][:] = True
+    b["h_mask"][2, 8:] = False
+    b["h_miss"][:] = False
+    b["h_src"][:] = 1
+    b["h_type"][:] = 1
+    b["h_cat"][:] = 1
+    b["h_emb"] = torch.randint(-127, 127, (4, 30, 128), generator=torch.Generator().manual_seed(1), dtype=torch.int8)
+    return b
+
+
+def test_history_task_positives_are_new_events_and_the_context_is_older():
+    b = _task_batch()
+    b["h_emb"][0, 20] = b["h_emb"][0, 0]  # the same item again, deeper in the history
+    torch.manual_seed(3)
+    d = history_task(b, k=4, n_neg=8)
+    assert d["y"][:, 4:].sum() == 0 and d["y"][:, :4].sum() > 0
+    assert torch.equal(d["y"].bool(), d["y"].bool() & d["c_mask"])
+    assert d["f"].abs().sum() == 0 and d["user"].abs().sum() == 0
+    for r in range(4):
+        ctx = d["h_emb"][r][d["h_mask"][r]]
+        for c in d["c_emb"][r][d["c_mask"][r]]:
+            assert not (ctx == c).all(-1).any(), "a candidate must not occur in the context"
+    # the context is a contiguous older part of the same history
+    n = int(d["h_mask"][1].sum())
+    assert torch.equal(d["h_emb"][1][:n], b["h_emb"][1][30 - n:])
+
+
+def test_history_task_runs_through_the_model_and_short_histories_have_no_positives():
+    b = _task_batch()
+    b["h_mask"][3, 5:] = False
+    d = history_task(b, k=4, n_neg=8)
+    assert d["y"][3].sum() == 0
+    s = Ranker(CFG)(d)
+    assert s.shape == d["c_mask"].shape and torch.isfinite(s).all()
 

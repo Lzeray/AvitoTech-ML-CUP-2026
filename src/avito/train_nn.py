@@ -102,6 +102,8 @@ def main() -> None:
 
     model = Ranker(cfg).to(device)
     print("params", sum(p.numel() for p in model.parameters()), flush=True)
+    if cfg.get("init_from"):  # weights from avito.pretrain_hist
+        model.load_state_dict(torch.load(WORK_DIR.parent / "runs" / cfg["init_from"] / "pre.pt", map_location=device)["ema"])
     ema = copy.deepcopy(model).eval().requires_grad_(False)
     decay_p = [p for p in model.parameters() if p.ndim >= 2]
     other_p = [p for p in model.parameters() if p.ndim < 2]
