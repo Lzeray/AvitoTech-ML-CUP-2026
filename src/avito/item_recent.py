@@ -2,10 +2,11 @@
 
 Train only, for val and test alike: val has too few feeds to fill recency windows, and mixing it in would change the
 meaning of the features between the two. The gap to test is longer than the gap to val, so check the transfer with
---drop-last-days 4, which rebuilds val features with the test gap.
+--drop-last-days 5, which rebuilds val features with about the test gap: from the last train day to the mean feed day
+it gives 9 days on val against 8.5 on test. 4 is wrong here, train has no feeds on 15.09 and the last day would be empty.
 
     python -m avito.item_recent --split val
-    python -m avito.item_recent --split val --drop-last-days 4 --name val_gap7
+    python -m avito.item_recent --split val --drop-last-days 5 --name val_gap
     python -m avito.item_recent --split test
 """
 
@@ -39,8 +40,9 @@ def build(item: np.ndarray, cat: np.ndarray, hour: np.ndarray, sh, cl, hi, lo, c
         "i_shows": np.log1p(tot), "i_shows1": np.log1p(window(s, 1)), "i_shows3": np.log1p(window(s, 3)),
         "i_shows7": np.log1p(window(s, 7)), "i_vel1": np.log((window(s, 1) + 1) / (tot + 10)),
         "i_vel3": np.log((window(s, 3) + 1) / (tot + 10)),
-        "i_first": np.where(tot > 0, (s > 0).argmax(1), s.shape[1]).astype(np.float32),
-        "i_last": np.where(tot > 0, s.shape[1] - 1 - (s[:, ::-1] > 0).argmax(1), -1).astype(np.float32),
+        # ages in days before the end of the stats, comparable between splits; unseen items are older than any seen one
+        "i_first": np.where(tot > 0, last - (s > 0).argmax(1), last + 1).astype(np.float32),
+        "i_last": np.where(tot > 0, (s[:, ::-1] > 0).argmax(1), last + 1).astype(np.float32),
         "i_seen": (tot > 0).astype(np.float32), "i_clicks": np.log1p(clk), "i_clicks3": np.log1p(window(c, 3)),
         "i_ctr20": (clk + 20 * prior) / (tot + 20), "i_ctr100": (clk + 100 * prior) / (tot + 100),
         "i_ctr_rel": (clk + 50 * prior) / (tot + 50) / np.maximum(prior, 1e-6),
