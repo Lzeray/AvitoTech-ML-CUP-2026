@@ -99,7 +99,7 @@ def main() -> None:
     print(f"base {b.mean():.5f}  A {b[half].mean():.5f}  B {b[~half].mean():.5f}", flush=True)
     fold = (uid.astype(np.int64) * 2654435761 % 4294967296) % 5
     rng = np.random.default_rng(0)
-    cols_all = [c for c in df.columns if c[:2] in ("i_", "h_", "c_")]
+    cols_all = [c for c in df.columns if c[:2] in ("i_", "h_", "c_", "p_")]
     save_set, save_run = a.save.split("=") if a.save else (None, None)
     for spec in a.sets:
         name, prefixes = spec.split("=")
