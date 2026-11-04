@@ -3,6 +3,12 @@
 Folds are by user, and the base models must not have seen the fold they are scored on, so use OOF runs.
 
     python -m avito.residual --feats val --base nn_v1=1 cb_v1=0.25 --sets items=i_ hist=h_ both=i_,h_
+
+With --save, the correction of one set goes to runs/<name>: oof_val.parquet and pred_test.parquet hold the correction
+alone (test: mean of the fold models), run.json the within-feed std of the base, which sets the scale for adding it.
+
+    python -m avito.residual --feats val_gap7 --base nn_v4_termw2_ft=1 cb_v1=0.1 --covis cv_log=0.05 pos_log=0.05 \\
+        --sets both=i_,h_ --save both=item_recent_corr --save-rounds 100
 """
 
 from __future__ import annotations
@@ -12,6 +18,7 @@ import os
 os.environ.setdefault("POLARS_MAX_THREADS", "6")
 
 import argparse
+import json
 from pathlib import Path
 
 import lightgbm as lgb
@@ -41,12 +48,32 @@ def add_runs(df: pl.DataFrame, base: dict[str, float], runs_dirs: list[Path]) ->
     return df
 
 
+def save_correction(run: str, df: pl.DataFrame, oof: np.ndarray, models: list, cols: list[str], a, base: np.ndarray,
+                    grp: np.ndarray, cnt: np.ndarray) -> None:
+    te = pl.read_parquet(WORK_DIR / "item_recent" / f"{a.test_feats}.parquet")
+    X = np.nan_to_num(te.select(cols).to_numpy().astype(np.float32))
+    pred = np.mean([m.predict(X, num_iteration=a.save_rounds) for m in models], axis=0)
+    out = WORK_DIR.parent / "runs" / run
+    out.mkdir(parents=True, exist_ok=True)
+    df.select(*KEYS, "target").with_columns(score=pl.Series(oof, dtype=pl.Float32)).write_parquet(out / "oof_val.parquet")
+    te.select(*KEYS).with_columns(score=pl.Series(pred, dtype=pl.Float32)).write_parquet(out / "pred_test.parquet")
+    d = base - (np.bincount(grp, base) / cnt)[grp]
+    std = float(np.sqrt(np.bincount(grp, d * d) / cnt).mean())
+    (out / "run.json").write_text(json.dumps({"args": vars(a), "columns": cols, "base_std": std}, indent=2, ensure_ascii=False))
+    drift = {c: [round(float(np.nanmean(df[c].to_numpy())), 4), round(float(np.nanmean(te[c].to_numpy())), 4)] for c in cols}
+    print(f"saved {out}, base std {std:.4f}, correction std val {oof.std():.4f} test {pred.std():.4f}", flush=True)
+    print("feature means val/test:", drift, flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--feats", default="val")
     ap.add_argument("--base", nargs="+", required=True, help="run=weight")
     ap.add_argument("--covis", nargs="*", default=[], help="feature=weight from work/covis/val_all_w5.parquet")
     ap.add_argument("--sets", nargs="+", required=True, help="name=prefix,prefix")
+    ap.add_argument("--save", default=None, help="set=run: save this set's correction to runs/<run>")
+    ap.add_argument("--save-rounds", type=int, default=100, choices=ROUNDS)
+    ap.add_argument("--test-feats", default="test")
     ap.add_argument("--runs-dirs", nargs="*", default=[str(WORK_DIR.parent / "runs"), str(WORK_DIR.parent / "laptop_old" / "runs")])
     a = ap.parse_args()
 
@@ -73,18 +100,21 @@ def main() -> None:
     fold = (uid.astype(np.int64) * 2654435761 % 4294967296) % 5
     rng = np.random.default_rng(0)
     cols_all = [c for c in df.columns if c[:2] in ("i_", "h_", "c_")]
+    save_set, save_run = a.save.split("=") if a.save else (None, None)
     for spec in a.sets:
         name, prefixes = spec.split("=")
         cols = [c for c in cols_all if c.startswith(tuple(prefixes.split(",")))]
         X = np.nan_to_num(df.select(cols).to_numpy().astype(np.float32))
         oof = {r: base.copy() for r in ROUNDS}
         imp = np.zeros(len(cols))
+        models = []
         for k in range(5):
             tr = fold != k
             g = np.bincount(grp[tr])
             ds = lgb.Dataset(X[tr], label=y[tr], group=g[g > 0], init_score=base[tr], params={"max_bin": 63, "verbose": -1})
             m = lgb.train(PARAMS, ds, num_boost_round=max(ROUNDS))
             imp += m.feature_importance("gain")
+            models.append(m)
             for r in ROUNDS:
                 oof[r][~tr] = base[~tr] + m.predict(X[~tr], num_iteration=r)
         print(f"== {name}: {len(cols)} features", flush=True)
@@ -94,6 +124,8 @@ def main() -> None:
             print(f"  rounds {r:3d}: {d.mean():+.5f} [{np.quantile(ci, .025):+.5f}, {np.quantile(ci, .975):+.5f}]  "
                   f"A {d[half].mean():+.5f} B {d[~half].mean():+.5f}", flush=True)
         print("  top:", [(cols[i], int(imp[i])) for i in np.argsort(imp)[::-1][:8]], flush=True)
+        if name == save_set:
+            save_correction(save_run, df, oof[a.save_rounds] - base, models, cols, a, base, grp, cnt)
 
 
 if __name__ == "__main__":
