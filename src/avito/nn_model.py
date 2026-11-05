@@ -6,6 +6,8 @@ embeddings. `pos` is modelled as an additive logit (PAL) during training and dro
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -253,9 +255,22 @@ def train_loss_inputs(b: dict, cfg: dict) -> tuple[torch.Tensor, torch.Tensor | 
     return mask, w
 
 
-def listwise_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+def _normalize_feeds(nll: torch.Tensor, n_pos: torch.Tensor, norm: str) -> torch.Tensor:
+    """Mean over feeds of a per-feed sum over positives. "feed": each feed counts the same, "idcg": as in the metric,
+    where a positive of a feed with m positives is worth 1/IDCG(m)."""
+    if norm == "feed":
+        return (nll / n_pos.clamp(min=1)).mean()
+    if norm == "idcg":
+        ideal = torch.cumsum(1.0 / torch.log2(torch.arange(2, 32, device=nll.device, dtype=torch.float32)), 0)
+        return (nll / ideal[n_pos.clamp(1, 30) - 1]).mean()
+    raise ValueError(f"unknown loss_norm {norm}")
+
+
+def listwise_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None,
+                  norm: str | None = None) -> torch.Tensor:
     """ListMLE truncated to the positives: each positive must beat all not-yet-picked candidates.
-    Mean per feed; with `weight` it is a weighted mean over the positives of the batch."""
+    Negatives have no order among themselves, and the order of positives is random, so the input order does not matter.
+    By default a mean per feed, and with `weight` a weighted mean over the positives of the batch; `norm` overrides both."""
     s = s.float().masked_fill(~mask, -1e4)
     key = (y > 0).float() * 2 + torch.rand_like(s)      # positives first, random order among ties
     key = key.masked_fill(~mask, -1.0)
@@ -264,10 +279,32 @@ def listwise_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: 
     is_pos = (y > 0).gather(1, order) & mask.gather(1, order)
     log_den = ss.flip(1).logcumsumexp(1).flip(1)
     nll = (log_den - ss) * is_pos
+    if norm is not None:
+        w = is_pos if weight is None else weight.gather(1, order) * is_pos
+        return _normalize_feeds((nll * w).sum(1), is_pos.sum(1), norm)
     if weight is not None:
         w = weight.gather(1, order) * is_pos
         return (nll * w).sum() / w.sum().clamp(min=1e-6)
     return (nll.sum(1) / is_pos.sum(1).clamp(min=1)).mean()
+
+
+def set_pl_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None,
+                norm: str = "idcg", orders: int = 8) -> torch.Tensor:
+    """Plackett-Luce likelihood that all positives come first in any order (Ma et al., AISTATS 2021), estimated from
+    `orders` random orders of the positives: the log of the mean probability, not the mean log of `listwise_loss`.
+    With one positive it equals softmax cross-entropy."""
+    s = s.float().masked_fill(~mask, -1e4)
+    pos = (y > 0) & mask
+    logp = []
+    for _ in range(orders):
+        key = (pos.float() * 2 + torch.rand_like(s)).masked_fill(~mask, -1.0)
+        order = key.argsort(dim=1, descending=True)
+        ss = s.gather(1, order)
+        is_pos = pos.gather(1, order)
+        w = is_pos if weight is None else weight.gather(1, order) * is_pos
+        logp.append(((ss - ss.flip(1).logcumsumexp(1).flip(1)) * w).sum(1))
+    nll = -(torch.stack(logp).logsumexp(0) - math.log(orders))
+    return _normalize_feeds(nll, pos.sum(1), norm)
 
 
 def lambda_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
@@ -296,7 +333,9 @@ def lambda_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: to
 def rank_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None, cfg: dict) -> torch.Tensor:
     name = cfg.get("loss", "listmle")
     if name == "listmle":
-        return listwise_loss(s, y, mask, weight)
+        return listwise_loss(s, y, mask, weight, cfg.get("loss_norm"))
+    if name == "set_pl":
+        return set_pl_loss(s, y, mask, weight, cfg.get("loss_norm", "idcg"), cfg.get("loss_orders", 8))
     if name == "lambda":
         return lambda_loss(s, y, mask, weight)
     raise ValueError(f"unknown loss {name}")

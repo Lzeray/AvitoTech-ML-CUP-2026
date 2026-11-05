@@ -1,3 +1,4 @@
+import itertools
 import math
 
 import pytest
@@ -5,7 +6,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from avito.pretrain_hist import history_task  # noqa: E402
-from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, lambda_loss, listwise_loss, numeric_features, train_loss_inputs  # noqa: E402
+from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, lambda_loss, listwise_loss, numeric_features, set_pl_loss, train_loss_inputs  # noqa: E402
 
 CFG = {"d": 16, "heads": 2, "dropout": 0.0, "hist_tokens": 8, "hist_layers": 1, "cand_layers": 1, "use_pal": True}
 
@@ -253,3 +254,47 @@ def test_history_task_runs_through_the_model_and_short_histories_have_no_positiv
     s = Ranker(CFG)(d)
     assert s.shape == d["c_mask"].shape and torch.isfinite(s).all()
 
+
+def _two_feeds():
+    s = torch.tensor([[2.0, 1.0, 0.5, -1.0, 0.0], [0.3, -0.2, 1.5, 0.7, 0.1]])
+    y = torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 1.0, 1.0, 0.0]])
+    return s, y, torch.ones_like(s, dtype=torch.bool)
+
+
+def test_set_pl_with_one_positive_is_softmax_ce():
+    s, y, m = _two_feeds()
+    expected = -torch.log_softmax(s[0], 0)[0]
+    assert set_pl_loss(s[:1], y[:1], m[:1], orders=4).item() == pytest.approx(expected.item(), abs=1e-5)
+    assert listwise_loss(s[:1], y[:1], m[:1], norm="idcg").item() == pytest.approx(expected.item(), abs=1e-5)
+
+
+def test_set_pl_matches_the_exact_likelihood_of_three_positives():
+    s, y, m = _two_feeds()
+    v = s[1].double().exp()
+    total = 0.0
+    for i, j, k in itertools.permutations([0, 2, 3]):
+        total += v[i] / v.sum() * v[j] / (v.sum() - v[i]) * v[k] / (v.sum() - v[i] - v[j])
+    torch.manual_seed(0)
+    # the mean over random orders is the sum over the 3! permutations divided by 3!; "feed" divides the feed by 3 positives
+    got = set_pl_loss(s[1:], y[1:], m[1:], norm="feed", orders=20000).item() * 3
+    assert got == pytest.approx(-math.log(total) + math.log(6), abs=0.02)
+
+
+def test_losses_do_not_depend_on_candidate_order():
+    s, y, m = _two_feeds()
+    p = torch.tensor([4, 3, 2, 1, 0])
+    torch.manual_seed(0)
+    assert set_pl_loss(s, y, m, orders=20000).item() == pytest.approx(set_pl_loss(s[:, p], y[:, p], m, orders=20000).item(), abs=0.03)
+    many = lambda a, b: sum(listwise_loss(a, b, m, norm="idcg").item() for _ in range(3000)) / 3000  # noqa: E731
+    assert many(s, y) == pytest.approx(many(s[:, p], y[:, p]), abs=0.03)
+
+
+def test_idcg_norm_gives_a_multi_positive_feed_less_weight_per_positive():
+    s, y, m = _two_feeds()
+    w = torch.ones_like(s)
+    torch.manual_seed(0)
+    by_batch = listwise_loss(s, y, m, w)
+    torch.manual_seed(0)
+    by_idcg = listwise_loss(s, y, m, w, norm="idcg")
+    assert by_idcg.item() != pytest.approx(by_batch.item(), abs=1e-3)
+    assert set_pl_loss(s.clone().requires_grad_(), y, m).requires_grad
