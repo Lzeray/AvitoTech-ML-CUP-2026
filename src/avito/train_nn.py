@@ -127,7 +127,8 @@ def main() -> None:
         t = (s - cfg["warmup_steps"]) / max(1, cfg["max_steps"] - cfg["warmup_steps"])
         return cfg["lr"] * (0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * min(t, 1.0))))
 
-    stream = TrainStream("train", cfg["batch_size"], cfg["max_hist"], cfg["max_cands"], cfg["seed"], start_epoch=step)
+    stream = TrainStream("train", cfg["batch_size"], cfg["max_hist"], cfg["max_cands"], cfg["seed"], start_epoch=step,
+                         from_ts=cfg.get("train_from_ts", 0))
     loader = DataLoader(stream, batch_size=None, num_workers=cfg["workers"], pin_memory=True, prefetch_factor=4,
                         persistent_workers=True, multiprocessing_context="spawn")  # polars deadlocks after fork
     log = open(out / "log.jsonl", "a")

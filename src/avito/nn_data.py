@@ -20,8 +20,9 @@ class Part:
     def __init__(self, path, max_hist: int):
         schema = pl.read_parquet_schema(path)
         extra = [c for c in ("target", "pos") if c in schema]
-        df = pl.read_parquet(path, columns=["feed_id", "user_id", "user_embedding"] + CAND + HIST + extra)
+        df = pl.read_parquet(path, columns=["feed_id", "timestamp", "user_id", "user_embedding"] + CAND + HIST + extra)
         self.n = df.height
+        self.timestamp = df["timestamp"].to_numpy()
         self.max_hist = max_hist
         self.feed_id = df["feed_id"].to_numpy()
         self.user_id = df["user_id"].to_numpy()
@@ -133,9 +134,10 @@ def collate(p: Part, ids: np.ndarray, mm: np.memmap, max_cands: int = 0, rng: np
 class TrainStream(IterableDataset):
     """Endless shuffled stream of train batches. Each worker owns a disjoint slice of the shuffled part list."""
 
-    def __init__(self, split: str, batch_size: int, max_hist: int, max_cands: int, seed: int, start_epoch: int = 0):
+    def __init__(self, split: str, batch_size: int, max_hist: int, max_cands: int, seed: int, start_epoch: int = 0,
+                 from_ts: int = 0):
         self.split, self.bs, self.max_hist, self.max_cands = split, batch_size, max_hist, max_cands
-        self.seed, self.start_epoch = seed, start_epoch
+        self.seed, self.start_epoch, self.from_ts = seed, start_epoch, from_ts
 
     def __iter__(self):
         info = get_worker_info()
@@ -150,7 +152,8 @@ class TrainStream(IterableDataset):
             for k in order[wid::nw]:
                 p = Part(files[k], self.max_hist)
                 ids = rng.permutation(p.n)
-                for s in range(0, p.n - self.bs + 1, self.bs):
+                ids = ids[p.timestamp[ids] >= self.from_ts]  # parts are not ordered by time, each spans all days
+                for s in range(0, len(ids) - self.bs + 1, self.bs):
                     yield collate(p, ids[s:s + self.bs], mm, self.max_cands, rng)
             epoch += 1
 
