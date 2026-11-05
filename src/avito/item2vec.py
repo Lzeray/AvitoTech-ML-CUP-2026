@@ -16,6 +16,7 @@ os.environ.setdefault("POLARS_MAX_THREADS", "4")
 
 import argparse
 import time
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -24,22 +25,36 @@ import torch
 from avito.data import WORK_DIR, flat_list, part_files
 
 
-def sequences(splits: list[str]) -> pl.DataFrame:
-    """user_id, history (newest first): the longest history per user, the latest one on equal length."""
-    best = None
-    for s in splits:
-        for f in part_files(s):
-            d = pl.read_parquet(f, columns=["user_id", "timestamp", "history__item_id"]).with_columns(
-                pl.col("history__item_id").list.len().alias("n")).filter(pl.col("n") >= 2)
-            best = d if best is None else pl.concat([best, d])
-            best = best.sort("n", "timestamp").unique("user_id", keep="last")
-    return best.select("user_id", "history__item_id")
+def sequences(splits: list[str], cache: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Flat item ids (newest first) and offsets: the longest history per user, the latest one on equal length."""
+    if cache.exists():
+        z = np.load(cache)
+        return z["raw"], z["offs"]
+    files = [f for s in splits for f in part_files(s)]
+    meta = []
+    for i, f in enumerate(files):
+        meta.append(pl.scan_parquet(f).select("user_id", "timestamp", pl.col("history__item_id").list.len().alias("n"))
+                    .with_row_index("row").with_columns(pl.lit(i).alias("part")).filter(pl.col("n") >= 2).collect())
+    best = pl.concat(meta).sort("n", "timestamp").unique("user_id", keep="last").sort("part", "row")
+    del meta
+    vals, lens = [], []
+    for i, g in best.group_by("part", maintain_order=True):
+        h = pl.read_parquet(files[i[0]], columns=["history__item_id"])[g["row"].to_numpy()]["history__item_id"]
+        v, o = flat_list(h)
+        vals.append(v.astype(np.int32))
+        lens.append(np.diff(o))
+    raw = np.concatenate(vals)
+    offs = np.r_[0, np.cumsum(np.concatenate(lens))]
+    np.savez(cache, raw=raw, offs=offs)
+    return raw, offs
 
 
 def make_pairs(v: np.ndarray, offs: np.ndarray, window: int, keep: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """(center, context) in both directions at lag <= window. Frequent items are subsampled, consecutive repeats dropped."""
-    feed = np.repeat(np.arange(len(offs) - 1), np.diff(offs))
-    m = (v >= 0) & (rng.random(len(v)) < keep[np.maximum(v, 0)])
+    feed = np.repeat(np.arange(len(offs) - 1, dtype=np.int32), np.diff(offs))
+    m = v >= 0
+    v, feed = v[m], feed[m]
+    m = rng.random(len(v)) < keep[v]
     v, feed = v[m], feed[m]
     new = np.r_[True, (v[1:] != v[:-1]) | (feed[1:] != feed[:-1])]
     v, feed = v[new], feed[new]
@@ -56,36 +71,44 @@ def train_sgns(v: np.ndarray, offs: np.ndarray, n: int, a: argparse.Namespace, d
     torch.manual_seed(a.seed)
     cnt = np.bincount(v[v >= 0], minlength=n).astype(np.float64)
     freq = cnt / cnt.sum()
-    keep = np.minimum(1.0, np.sqrt(a.subsample / np.maximum(freq, 1e-12)))
+    keep = np.minimum(1.0, np.sqrt(a.subsample / np.maximum(freq, 1e-12))).astype(np.float32)
     cum = torch.tensor(np.cumsum(cnt ** 0.75 / (cnt ** 0.75).sum()), dtype=torch.float32, device=device)
 
     inp = torch.nn.Embedding(n, a.dim, sparse=True, device=device)
     out = torch.nn.Embedding(n, a.dim, sparse=True, device=device)
     torch.nn.init.normal_(inp.weight, std=0.1 / a.dim ** 0.5)
     torch.nn.init.zeros_(out.weight)
-    params = [*inp.parameters(), *out.parameters()]
-    opt = torch.optim.SparseAdam(params, lr=a.lr)
+    opt = torch.optim.SparseAdam([*inp.parameters(), *out.parameters()], lr=a.lr)
+    n_users = len(offs) - 1
+    starts = np.arange(0, n_users, a.chunk_users)
+    total_chunks = a.epochs * len(starts)
     t0 = time.time()
+    done = 0
     for ep in range(a.epochs):
-        p = make_pairs(v, offs, a.window, keep, rng)
-        p = p[:, rng.permutation(p.shape[1])]
         total, seen = 0.0, 0
-        for g in opt.param_groups:
-            g["lr"] = a.lr * (1 - ep / a.epochs)
-        for s in range(0, p.shape[1], a.batch):
-            c = torch.from_numpy(p[0, s:s + a.batch].astype(np.int64)).to(device)
-            x = torch.from_numpy(p[1, s:s + a.batch].astype(np.int64)).to(device)
-            neg = torch.searchsorted(cum, torch.rand(len(c), a.neg, device=device)).clamp_max(n - 1)
-            e = inp(c)
-            pos = (e * out(x)).sum(-1)
-            bad = (e.unsqueeze(1) * out(neg)).sum(-1)
-            loss = -torch.nn.functional.logsigmoid(pos).mean() - torch.nn.functional.logsigmoid(-bad).sum(1).mean()
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            total += float(loss) * len(c)
-            seen += len(c)
-        print(f"epoch {ep + 1}/{a.epochs}: {p.shape[1]} pairs, loss {total / seen:.4f}, {time.time() - t0:.0f}s", flush=True)
+        for s0 in rng.permutation(starts):  # chunks instead of one shuffle: all pairs of an epoch would not fit in RAM
+            s1 = min(s0 + a.chunk_users, n_users)
+            p = make_pairs(v[offs[s0]:offs[s1]], offs[s0:s1 + 1] - offs[s0], a.window, keep, rng)
+            p = p[:, rng.permutation(p.shape[1])]
+            for g in opt.param_groups:
+                g["lr"] = a.lr * max(0.05, 1 - done / total_chunks)
+            for s in range(0, p.shape[1], a.batch):
+                c = torch.from_numpy(p[0, s:s + a.batch].astype(np.int64)).to(device)
+                x = torch.from_numpy(p[1, s:s + a.batch].astype(np.int64)).to(device)
+                neg = torch.searchsorted(cum, torch.rand(len(c), a.neg, device=device)).clamp_max(n - 1)
+                e = inp(c)
+                pos = (e * out(x)).sum(-1)
+                bad = (e.unsqueeze(1) * out(neg)).sum(-1)
+                loss = -torch.nn.functional.logsigmoid(pos).mean() - torch.nn.functional.logsigmoid(-bad).sum(1).mean()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+                total += float(loss) * len(c)
+                seen += len(c)
+            done += 1
+            if done % 5 == 0:
+                print(f"chunk {done}/{total_chunks}: pairs {seen}, loss {total / seen:.4f}, {time.time() - t0:.0f}s", flush=True)
+        print(f"epoch {ep + 1}/{a.epochs}: pairs {seen}, loss {total / seen:.4f}, {time.time() - t0:.0f}s", flush=True)
     return inp.weight.detach().cpu().numpy()
 
 
@@ -93,10 +116,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="val")
     ap.add_argument("--sources", nargs="+", default=["train"])
-    ap.add_argument("--dim", type=int, default=64)
+    ap.add_argument("--dim", type=int, default=48)
     ap.add_argument("--window", type=int, default=5)
     ap.add_argument("--neg", type=int, default=5)
-    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--chunk-users", type=int, default=100_000)
+    ap.add_argument("--max-vocab", type=int, default=3_000_000)
     ap.add_argument("--batch", type=int, default=1 << 16)
     ap.add_argument("--lr", type=float, default=0.002)
     ap.add_argument("--subsample", type=float, default=1e-5)
@@ -107,17 +132,30 @@ def main() -> None:
     a = ap.parse_args()
 
     t0 = time.time()
-    seq = sequences(a.sources)
-    raw, offs = flat_list(seq["history__item_id"])
-    print(f"{seq.height} users, {len(raw)} events, {time.time() - t0:.0f}s", flush=True)
-    ids, inv, cnt = np.unique(raw, return_inverse=True, return_counts=True)
-    ok = (cnt >= a.min_count) & (ids > 0)
-    dense = np.full(len(ids), -1, dtype=np.int64)
-    dense[ok] = np.arange(int(ok.sum()))
-    v = dense[inv]
-    kept = ids[ok]
-    print(f"vocabulary {len(kept)} of {len(ids)} items, events kept {(v >= 0).mean():.3f}", flush=True)
-    del seq, raw, inv
+    out_dir = WORK_DIR / "item2vec"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw, offs = sequences(a.sources, out_dir / f"seq_{'_'.join(a.sources)}.npz")
+    print(f"{len(offs) - 1} users, {len(raw)} events, {time.time() - t0:.0f}s", flush=True)
+
+    target = [pl.read_parquet(f, columns=["item_id", "history__item_id"]) for f in part_files(a.split)]
+    cand = np.unique(np.concatenate([flat_list(d["item_id"])[0] for d in target]))
+    hist = np.unique(np.concatenate([flat_list(d["history__item_id"])[0] for d in target]))
+    del target
+    size = int(max(raw.max(), cand.max(), hist.max())) + 1
+    cnt = np.bincount(raw, minlength=size)
+    print(f"items: {(cnt > 0).sum()} in sources; val candidates {len(cand)}, of them in sources {(cnt[cand] > 0).mean():.3f}, "
+          f"with min count {(cnt[cand] >= a.min_count).mean():.3f}", flush=True)
+    # the items of the target split first, then the most frequent ones; the tables and Adam states must fit in VRAM
+    score = cnt.astype(np.float64)
+    score[np.r_[cand, hist]] += 1e12
+    score[(cnt < a.min_count) | (np.arange(size) == 0)] = 0
+    top = np.argpartition(-score, min(a.max_vocab, size - 1))[:a.max_vocab]
+    kept = np.sort(top[score[top] > 0])
+    lut = np.full(size, -1, dtype=np.int32)
+    lut[kept] = np.arange(len(kept), dtype=np.int32)
+    v = lut[raw]
+    print(f"vocabulary {len(kept)}, events kept {(v >= 0).mean():.3f}, {time.time() - t0:.0f}s", flush=True)
+    del raw, cnt, score, top, lut
 
     vec = train_sgns(v, offs, len(kept), a, a.device).astype(np.float32)
     vec /= np.linalg.norm(vec, axis=1, keepdims=True) + 1e-9
@@ -150,9 +188,7 @@ def main() -> None:
                 feats[known, 3] = sim[:, np.argmin(age)]
             rows.append(pl.DataFrame({"feed_id": np.repeat(fid[i], len(c)), "item_id": cm}).hstack(
                 pl.DataFrame(feats, schema=["iv_mean", "iv_max", "iv_top5", "iv_last"])))
-    out = WORK_DIR / "item2vec"
-    out.mkdir(parents=True, exist_ok=True)
-    pl.concat(rows).write_parquet(out / f"{a.split}.parquet")
+    pl.concat(rows).write_parquet(out_dir / f"{a.split}.parquet")
     print(f"candidates with a vector {seen_c / total_c:.3f}; saved, {time.time() - t0:.0f}s", flush=True)
     print("DONE", flush=True)
 
