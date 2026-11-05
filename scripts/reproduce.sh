@@ -75,7 +75,10 @@ if run_from simple; then  # one attention layer on each side, d=64, longer train
     PY="$PY" scripts/train_cfg.sh "$cfg"
     PY="$PY" scripts/train_cfg_seeds.sh "$cfg" 43 44
   done
+  PY="$PY" scripts/train_cfg_seeds.sh nn_s14_d64_b64 42 43 44  # these runs carry the seed in the name, 42 included
   blend3 nn_s1_d64 d64x3_cb_covis
   blend3 nn_s8_d64_long d64longx3_cb_covis
   blend3 nn_s11_d64_long400 d64long400x3_cb_covis
+  "$PY" -m avito.blend_z --runs nn_s14_d64_b64_s42_ft=1 nn_s14_d64_b64_s43_ft=1 cb_v1=0.2 --covis cv_log=0.1 pos_log=0.1 --name d64b64x2_cb_covis --save
+  "$PY" -m avito.submission check "$(ls -t submissions/*_d64b64x2_cb_covis.parquet | head -1)"
 fi
