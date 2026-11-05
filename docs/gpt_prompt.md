@@ -26,7 +26,7 @@ Target: binary, "any event from the target set". The set and the event codes are
 # Current best (public 0.37781, val 0.38338)
 Mean of within-feed z-scores: 3 seeds of the NN + 0.1 CatBoost (YetiRank) + 0.05 cv_log + 0.05 pos_log (covisitation features, built from earlier splits).
 
-NN: listwise transformer, d=64, 4 heads, 1 attention layer over 64 history tokens, 1 layer over candidates with cross-attention to history. Inputs: projected embeddings, category/type/source tables, 49 hand-made numeric features (candidate vs history and user similarities, category matches, feed-level values) plus within-feed z-scores and ranks, periodic numeric embeddings. Additive position logit in train, dropped at inference. ListMLE. Terminal clicks (last positive in position order) weigh 2. AdamW, lr 1e-3, cosine to 1e-5, EMA 0.999, batch 32 feeds, max 128 candidates. About 2400 feeds/s, so 400k steps (about 4 passes over train) = 1.5 h.
+NN: listwise transformer, d=64, 4 heads, 1 attention layer over 64 history tokens, 1 layer over candidates with cross-attention to history. Inputs: projected embeddings, category/type/source tables, 49 hand-made numeric features (candidate vs history and user similarities, category matches, feed-level values) plus within-feed z-scores and ranks, periodic numeric embeddings. Additive position logit in train, dropped at inference. ListMLE. The last shown candidate of a feed reaching position 30+ gets loss weight 2 when clicked (a click there is partly a session end). AdamW, lr 1e-3, cosine to 1e-5, EMA 0.999, batch 32 feeds, max 128 candidates. About 2400 feeds/s, so 400k steps (about 4 passes over train) = 1.5 h.
 Then fine-tune on val: 5 user folds, lr 1e-4, up to 6 epochs, OOF for evaluation, refit on all of val for test.
 
 # Results (val, public)
@@ -54,7 +54,7 @@ Models trained from scratch on 7k val feeds reach .366, so 270x more biased trai
 1. Why did simplifying (d=128 to d=64) help so much, and why does training longer still help while more data per se does not?
 2. Why does a model learned on biased train gain from a little randomized val, and is more of that gain available?
 3. Why is the score so low in absolute terms: is it near the noise ceiling for one-positive feeds? Can you estimate a ceiling from the data, and what would 0.39 imply about information available in the features?
-4. What information in these columns might no model of ours can currently represent?
+4. What information in these columns can our current model not represent?
 
 # Already running, do not spend your answer on these
 Batch 64; d=128 at 400k steps; lr 3e-4 at 400k; 800k steps.
