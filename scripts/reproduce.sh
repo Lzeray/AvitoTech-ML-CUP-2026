@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Full pipeline of the submissions 20261103_0654_w2base_cb_covis (public 0.37165) and 20261104_2220_w2base_item_recent,
-# on the gpu-box setup from CLAUDE.md.
+# Full pipeline of the submissions on the gpu-box setup from CLAUDE.md:
+#   20261103_0654_w2base_cb_covis (public 0.37165), 20261104_2220_w2base_item_recent,
+#   20261105_0027_d64x3_cb_covis (0.37392), 20261105_1234_d64longx3_cb_covis (0.37514), 20261105_1722_d64long400x3_cb_covis.
 # Needs: AVITO_DATA, AVITO_WORK, PYTHONPATH and PY as in env.sh, packages from requirements-gpu.txt, a GPU with 8 GB.
 # Takes about a day when run from scratch. Finished runs are not skipped, so restart it from the step you need:
-#   source env.sh; scripts/reproduce.sh [features|covis|catboost|nn|blend|correction]
+#   source env.sh; scripts/reproduce.sh [features|covis|catboost|nn|blend|correction|simple]
 #
 # Seeds and configs are fixed, but GPU training is not bit-exact and the models were trained at different commits, so
 # expect scores within seed noise (about 0.001 on val), not an identical file. Only full-train steps need 26 GB of RAM.
@@ -12,7 +13,7 @@ cd "$(dirname "$0")/.."
 PY="${PY:-python}"
 step="${1:-features}"
 run_from() {  # true when the requested start is this step or an earlier one
-  local order=(features covis catboost nn blend correction) i
+  local order=(features covis catboost nn blend correction simple) i
   for i in "${order[@]}"; do
     [ "$i" = "$step" ] && return 0
     [ "$i" = "$1" ] && return 1
@@ -63,4 +64,18 @@ if run_from correction; then  # val features with about the gap of test, see avi
     --corr-test "$runs/pred_test.parquet" --name w2base_item_recent \
     --base-std "$("$PY" -c "import json, sys; print(json.load(open(sys.argv[1]))['base_std'])" "$runs/run.json")"
   "$PY" -m avito.submission check "$(ls -t submissions/*_w2base_item_recent.parquet | head -1)"
+fi
+
+if run_from simple; then  # one attention layer on each side, d=64, longer training; features, covis and catboost as above
+  blend3() {  # run, name
+    "$PY" -m avito.blend_z --runs "$1_ft=1" "$1_s43_ft=1" "$1_s44_ft=1" cb_v1=0.3 --covis cv_log=0.15 pos_log=0.15 --name "$2" --save
+    "$PY" -m avito.submission check "$(ls -t submissions/*_"$2".parquet | head -1)"
+  }
+  for cfg in nn_s1_d64 nn_s8_d64_long nn_s11_d64_long400; do
+    PY="$PY" scripts/train_cfg.sh "$cfg"
+    PY="$PY" scripts/train_cfg_seeds.sh "$cfg" 43 44
+  done
+  blend3 nn_s1_d64 d64x3_cb_covis
+  blend3 nn_s8_d64_long d64longx3_cb_covis
+  blend3 nn_s11_d64_long400 d64long400x3_cb_covis
 fi
