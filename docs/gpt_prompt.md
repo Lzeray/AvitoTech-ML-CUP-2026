@@ -37,6 +37,7 @@ Then fine-tune on val: 5 user folds, lr 1e-4, up to 6 epochs, OOF for evaluation
 | d=64 x3, 400k steps + CB + covis | .38338 | .37781 |
 Single d=64 after fine-tune: 100k .3779, 200k .3799, 400k .3810. NN x3 alone at 400k: .38329, so CB and covis now add almost nothing.
 lr 3e-4 at 200k: .38039 vs .37914 at lr 1e-3 (one seed).
+Batch 64 instead of 32 at 200k steps, lr 1e-3: .38295 single model, +.0038 [+.0020, +.0055] vs batch 32, +.0017 vs 400k steps at batch 32 (one seed, 52 min). This is the largest gain of any single change.
 Val-public gap: 0.0056-0.0086. Seed noise of one model: about 0.001. 95% interval of a paired difference between models: about +-0.0015.
 
 Target: public 0.385, i.e. val about 0.391-0.394. Leaderboard top passed 0.39. I suspect results far above 0.385 may involve leakage, but this is unverified; a legitimate signal I am missing is just as possible.
@@ -51,13 +52,13 @@ Evaluation: NDCG@5/10/20/30 all improve in line with full NDCG; no separate top-
 Models trained from scratch on 7k val feeds reach .366, so 270x more biased train data gives only about +0.005.
 
 # Puzzles to explain
-1. Why did simplifying (d=128 to d=64) help so much, and why does training longer still help while more data per se does not?
+1. Why did simplifying (d=128 to d=64) help so much, why do longer training, lower lr and especially a larger batch help, while more data per se does not? Gradient noise is my current guess: challenge it.
 2. Why does a model learned on biased train gain from a little randomized val, and is more of that gain available?
 3. Why is the score so low in absolute terms: is it near the noise ceiling for one-positive feeds? Can you estimate a ceiling from the data, and what would 0.39 imply about information available in the features?
 4. What information in these columns can our current model not represent?
 
 # Already running, do not spend your answer on these
-Batch 64; d=128 at 400k steps; lr 3e-4 at 400k; 800k steps.
+Seeds of batch 64; batch 128; d=128 with batch 64. Next: lr and step counts around the best batch size.
 
 # What I want
 Search recent papers and competition write-ups (RecSys Challenge, KDD Cup, industrial LTR with randomized holdout data). Cite only sources you actually opened, with links, and say which claims are your own inference. Do not invent numbers.
