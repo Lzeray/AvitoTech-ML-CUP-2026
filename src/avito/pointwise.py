@@ -29,31 +29,37 @@ from avito.train_gbdt import ID_COLS, load_lean
 
 
 def fit_logreg(x: np.ndarray, y: np.ndarray, epochs: int, seed: int):
-    """Logistic regression on standardized features with quantile-clipped inputs and missing indicators."""
-    lo, hi = np.nanquantile(x[::50], [.001, .999], axis=0)
+    """Logistic regression on standardized, quantile-clipped features plus missing indicators.
+
+    Batches are prepared on the fly from the raw float32 matrix, so no full-size copies are made."""
+    sub = x[::50]
+    lo, hi = np.nanquantile(sub, [.001, .999], axis=0)
+    nan_cols = np.isnan(sub).any(0)
+
     def prep(m: np.ndarray) -> np.ndarray:
         nan = np.isnan(m)
         m = np.clip(np.where(nan, 0, m), lo, hi)
         return np.concatenate([m, nan[:, nan_cols]], 1).astype(np.float32)
-    nan_cols = np.isnan(x[::50]).any(0)
-    z = prep(x)
-    mu, sd = z.mean(0), z.std(0) + 1e-6
+
+    zs = prep(sub)
+    mu, sd = zs.mean(0), zs.std(0) + 1e-6
+    norm = lambda m: torch.from_numpy((prep(m) - mu) / sd)
     torch.manual_seed(seed)
-    lin = torch.nn.Linear(z.shape[1], 1)
+    lin = torch.nn.Linear(zs.shape[1], 1)
     opt = torch.optim.Adam(lin.parameters(), lr=1e-2)
-    xt, yt = torch.from_numpy((z - mu) / sd), torch.from_numpy(y.astype(np.float32))
-    g = torch.Generator().manual_seed(seed)
+    yt = torch.from_numpy(y.astype(np.float32))
+    rng = np.random.default_rng(seed)
     for e in range(epochs):
-        perm = torch.randperm(len(yt), generator=g)
+        perm = rng.permutation(len(y))
         tot = 0.0
-        for i in range(0, len(yt), 65536):
-            b = perm[i:i + 65536]
-            loss = torch.nn.functional.binary_cross_entropy_with_logits(lin(xt[b]).squeeze(1), yt[b])
+        for i in range(0, len(y), 65536):
+            b = np.sort(perm[i:i + 65536])
+            loss = torch.nn.functional.binary_cross_entropy_with_logits(lin(norm(x[b])).squeeze(1), yt[b])
             opt.zero_grad(); loss.backward(); opt.step()
             tot += float(loss) * len(b)
-        print(f"epoch {e + 1}: logloss {tot / len(yt):.5f}", flush=True)
+        print(f"epoch {e + 1}: logloss {tot / len(y):.5f}", flush=True)
     w, b0 = lin.weight.detach().numpy()[0], float(lin.bias.detach())
-    return lambda m: ((prep(m) - mu) / sd) @ w + b0
+    return lambda m: np.concatenate([((prep(m[i:i + 500000]) - mu) / sd) @ w + b0 for i in range(0, len(m), 500000)])
 
 
 def main() -> None:
