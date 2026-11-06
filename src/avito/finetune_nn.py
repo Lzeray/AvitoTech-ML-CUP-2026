@@ -4,6 +4,9 @@ Every epoch is scored out-of-fold, so the curve shows whether val feeds add anyt
 With --predict-test the model is then refit on the whole val for the best epoch count and predicts test.
 
     python -m avito.finetune_nn --run nn_v1 --name nn_v1_ft --lr 1e-4 --epochs 6 [--predict-test | --refit-only]
+
+--train-mix r adds r train batches (biased, with PAL and the train loss of the config) per val batch, so the model keeps
+the train stream while it adapts to val. r may be fractional.
 """
 
 from __future__ import annotations
@@ -20,11 +23,12 @@ import time
 import numpy as np
 import polars as pl
 import torch
+from torch.utils.data import DataLoader
 
 from avito.data import WORK_DIR, item_embeddings, part_files
 from avito.metric import ndcg
-from avito.nn_data import Part, collate, eval_batches
-from avito.nn_model import Ranker, rank_loss
+from avito.nn_data import Part, TrainStream, collate, eval_batches
+from avito.nn_model import Ranker, rank_loss, train_loss_inputs
 from avito.train_nn import predict, to_device
 
 
@@ -32,9 +36,19 @@ def user_folds(user_id: np.ndarray, folds: int, seed: int) -> np.ndarray:
     return (pl.Series(user_id).hash(seed=seed) % folds).to_numpy().astype(np.int64)
 
 
-def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.ndarray], a, device, seed: int):
-    """Yield the EMA model after each epoch, training on the feeds selected by `keep` (one bool mask per part)."""
+def train_stream(cfg: dict, seed: int):
+    """Endless train batches for --train-mix, from data workers."""
+    stream = TrainStream("train", cfg["batch_size"], cfg["max_hist"], cfg["max_cands"], seed)
+    return iter(DataLoader(stream, batch_size=None, num_workers=4, pin_memory=True, prefetch_factor=4,
+                           persistent_workers=True, multiprocessing_context="spawn"))  # polars deadlocks after fork
+
+
+def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.ndarray], a, device, seed: int, tr=None):
+    """Yield the EMA model after each epoch, training on the feeds selected by `keep` (one bool mask per part).
+
+    With a.train_mix > 0, `tr` yields train batches that are mixed in between the val batches."""
     rng = np.random.default_rng(seed)
+    mix_rng = np.random.default_rng([seed, 1])  # separate, so that without --train-mix the val batches stay as before
     torch.manual_seed(seed)
     model = Ranker(cfg).to(device)
     model.load_state_dict(state)
@@ -48,14 +62,26 @@ def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.nd
             ids = rng.permutation(np.flatnonzero(m))
             chunks += [(i, ids[s:s + a.batch_size]) for s in range(0, len(ids), a.batch_size)]
         model.train()
+        order = []
         for j in rng.permutation(len(chunks)):
-            i, ids = chunks[j]
-            d = to_device(collate(parts[i], ids, mm, cfg["max_cands"], rng), device)
+            order.append(j)
+            n_tr = int(a.train_mix) + int(mix_rng.random() < a.train_mix - int(a.train_mix))
+            order += [-1] * n_tr
+        for j in order:
             for g in opt.param_groups:
                 g["lr"] = a.lr * min(1.0, (step + 1) / a.warmup)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                s = model(d)  # no PAL: val feeds are randomized, position carries no bias to explain away
-            loss = rank_loss(s, d["y"], d["c_mask"], None, cfg)
+            if j < 0:
+                d = to_device(next(tr), device)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    s = model.train_logits(d)
+                mask, w = train_loss_inputs(d, cfg)
+                loss = rank_loss(s, d["y"], mask, w, cfg)
+            else:
+                i, ids = chunks[j]
+                d = to_device(collate(parts[i], ids, mm, cfg["max_cands"], rng), device)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    s = model(d)  # no PAL: val feeds are randomized, position carries no bias to explain away
+                loss = rank_loss(s, d["y"], d["c_mask"], None, cfg)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, cfg["grad_clip"])
@@ -68,9 +94,9 @@ def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.nd
         yield ema
 
 
-def refit_and_predict(state: dict, cfg: dict, parts: list[Part], mm, a, device, out) -> None:
+def refit_and_predict(state: dict, cfg: dict, parts: list[Part], mm, a, device, out, tr=None) -> None:
     keep = [np.ones(p.n, dtype=bool) for p in parts]
-    for ema in train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + a.folds):
+    for ema in train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + a.folds, tr):
         pass
     te = predict(ema, eval_batches("test", cfg["max_hist"]), device)
     te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
@@ -89,6 +115,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--scratch", action="store_true", help="random init instead of the checkpoint: randomized feeds only")
     ap.add_argument("--predict-test", action="store_true")
+    ap.add_argument("--train-mix", type=float, default=0.0, help="train batches per val batch")
     ap.add_argument("--refit-only", action="store_true", help="skip CV: refit on all of val for --epochs and predict test")
     a = ap.parse_args()
 
@@ -109,6 +136,7 @@ def main() -> None:
     parts = [Part(f, cfg["max_hist"]) for f in part_files("val")]
     mm = item_embeddings("val")
     part_folds = [user_folds(p.user_id, a.folds, a.seed) for p in parts]
+    tr = train_stream(cfg, a.seed + 1000) if a.train_mix > 0 else None
 
     base = Ranker(cfg).to(device)
     base.load_state_dict(state)
@@ -120,7 +148,7 @@ def main() -> None:
     print(f"start {a.run} step {ck['step']}: val NDCG {base_ndcg:.5f}", flush=True)
 
     if a.refit_only:
-        refit_and_predict(state, cfg, parts, mm, a, device, out)
+        refit_and_predict(state, cfg, parts, mm, a, device, out, tr)
         print(f"DONE refit {a.epochs} epochs in {time.time() - t0:.0f}s", flush=True)
         return
 
@@ -130,7 +158,7 @@ def main() -> None:
         keep = [f != k for f in part_folds]
         mask = row_fold == k
         f_base = ndcg(fid[mask], df["score"].to_numpy()[mask], tgt[mask])
-        for e, ema in enumerate(train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + k)):
+        for e, ema in enumerate(train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + k, tr)):
             s = predict(ema, va, device)["score"].to_numpy()
             oof[e, mask] = s[mask]
             rec = {"fold": k, "epoch": e + 1, "ndcg": ndcg(fid[mask], s[mask], tgt[mask]), "base": f_base,
@@ -146,7 +174,7 @@ def main() -> None:
 
     if a.predict_test:
         a.epochs = best + 1
-        refit_and_predict(state, cfg, parts, mm, a, device, out)
+        refit_and_predict(state, cfg, parts, mm, a, device, out, tr)
 
     (out / "run.json").write_text(json.dumps({"args": vars(a), "start": a.run, "start_ndcg": base_ndcg, "oof_by_epoch": curve,
                                               "best_epoch": best + 1, "val_all": curve[best]}, indent=2))
