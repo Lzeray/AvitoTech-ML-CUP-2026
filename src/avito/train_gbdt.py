@@ -4,6 +4,7 @@ Val is split by user into halves A/B: A drives early stopping, B gives an unbias
 `pos` is a training-only feature; on val/test it is replaced by a constant (several tried on val A).
 
     python -m avito.train_gbdt --name cb_v1 --train-parts 48
+    python -m avito.train_gbdt --name cb_v2 --train-parts 96 --lean   # numpy loading, category_id as a number
 """
 
 from __future__ import annotations
@@ -32,6 +33,25 @@ def load(split: str, max_parts: int = 0) -> pl.DataFrame:
     return pl.concat([pl.read_parquet(f) for f in files]).sort("feed_id", maintain_order=True)
 
 
+def load_lean(split: str, feats: list[str], max_parts: int = 0) -> tuple[np.ndarray, pl.DataFrame]:
+    """Features straight into one float32 matrix (no pandas copy), so twice the train fits in RAM."""
+    files = sorted((WORK_DIR / "features_v1" / split).glob("*.parquet"))
+    if max_parts:
+        files = files[:max_parts]
+    ncols = [c for c in ["feed_id", "item_id", "user_id", "target"] if c in pl.read_parquet_schema(files[0])]
+    n = sum(pl.scan_parquet(f).select(pl.len()).collect().item() for f in files)
+    x = np.empty((n, len(feats)), dtype=np.float32)
+    ids, r = [], 0
+    for f in files:
+        df = pl.read_parquet(f).sort("feed_id", maintain_order=True)
+        if "pos" in feats:
+            df = df.with_columns(pl.col("pos").fill_nan(300.0) if "pos" in df.columns else pl.lit(0.0).alias("pos"))
+        x[r:r + df.height] = df.select(pl.col(feats).cast(pl.Float32)).to_numpy()
+        ids.append(df.select(ncols))
+        r += df.height
+    return x, pl.concat(ids)
+
+
 def to_pool(df: pl.DataFrame, feats: list[str], pos_const: float | None, with_label: bool = True) -> Pool:
     if "pos" in feats and (pos_const is not None or "pos" not in df.columns):
         df = df.with_columns(pos=pl.lit(pos_const if pos_const is not None else 0.0, dtype=pl.Float32))
@@ -54,11 +74,14 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=0.08)
     ap.add_argument("--depth", type=int, default=8)
     ap.add_argument("--loss", default="YetiRank")
+    ap.add_argument("--lean", action="store_true", help="numpy loading; category_id is used as a number")
     a = ap.parse_args()
 
     out = WORK_DIR.parent / "runs" / a.name
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
+    if a.lean:
+        return main_lean(a, out, t0)
     tr = load("train", a.train_parts)
     va = load("val")
     te = load("test")
@@ -106,6 +129,60 @@ def main() -> None:
     te_pred = te.select("feed_id", "item_id").with_columns(score=pl.Series(score(te, best_c), dtype=pl.Float32))
     te_pred.write_parquet(out / "pred_test.parquet")
 
+    imp = sorted(zip(feats, model.get_feature_importance(type="PredictionValuesChange")), key=lambda x: -x[1])
+    print("top features:", [(f, round(v, 2)) for f, v in imp[:25]], flush=True)
+    (out / "run.json").write_text(json.dumps({"args": vars(a), "features": feats, "metrics": res,
+                                              "trees": model.tree_count_,
+                                              "importance": [(f, float(v)) for f, v in imp]}, indent=2))
+    print(json.dumps(res, indent=2), flush=True)
+    print(f"DONE in {time.time() - t0:.0f}s -> {out}", flush=True)
+
+
+def main_lean(a: argparse.Namespace, out: Path, t0: float) -> None:
+    files = sorted((WORK_DIR / "features_v1" / "train").glob("*.parquet"))
+    feats = [c for c in pl.read_parquet_schema(files[0]) if c not in ID_COLS] + ([] if a.no_pos else ["pos"])
+    x, ids = load_lean("train", feats, a.train_parts)
+    print(f"loaded train {x.shape} ({x.nbytes / 2**30:.1f} GiB) in {time.time() - t0:.0f}s", flush=True)
+    xv, va = load_lean("val", [f for f in feats if f != "pos"])
+    xt, te = load_lean("test", [f for f in feats if f != "pos"])
+    pi = len(feats) - 1  # pos is the last column on train; val/test get a constant there
+    with_pos = (lambda m, c: np.insert(m, pi, c, axis=1)) if not a.no_pos else (lambda m, c: m)
+    half = (va["user_id"].hash(seed=17) % 2 == 0).to_numpy()
+
+    model = CatBoostRanker(
+        loss_function=a.loss, eval_metric="NDCG:type=Base", iterations=a.iters, learning_rate=a.lr, depth=a.depth,
+        l2_leaf_reg=5, task_type="GPU", devices="0", gpu_ram_part=0.8, border_count=128, random_seed=42,
+        boosting_type="Plain", od_type="Iter", od_wait=300, use_best_model=True, verbose=200, metric_period=25,
+        allow_writing_files=False,
+    )
+    train_pool = Pool(x, label=ids["target"].to_numpy(), group_id=ids["feed_id"].to_numpy(), feature_names=feats)
+    del x
+    va_a = va.filter(half)
+    eval_pool = Pool(with_pos(xv[half], 0.0), label=va_a["target"].to_numpy(), group_id=va_a["feed_id"].to_numpy(),
+                     feature_names=feats)
+    model.fit(train_pool, eval_set=eval_pool)
+    del train_pool
+    model.save_model(str(out / "model.cbm"))
+    print(f"trained {model.tree_count_} trees in {time.time() - t0:.0f}s", flush=True)
+
+    res: dict[str, float] = {}
+    fid, tgt = va["feed_id"].to_numpy(), va["target"].to_numpy()
+    consts = [None] if a.no_pos else [5.0, 10.0, 20.0, 30.0, 45.0]
+    preds = {}
+    for c in consts:
+        preds[c] = model.predict(with_pos(xv, c if c is not None else 0.0))
+        for nm, m in (("A", half), ("B", ~half), ("all", np.ones(len(half), bool))):
+            res[f"val_{nm}_pos{c}"] = ndcg(fid[m], preds[c][m], tgt[m])
+        print(f"pos={c}: A={res[f'val_A_pos{c}']:.5f} B={res[f'val_B_pos{c}']:.5f} all={res[f'val_all_pos{c}']:.5f}",
+              flush=True)
+    best_c = max(consts, key=lambda c: res[f"val_A_pos{c}"] if c is not None else 0)  # choose on A only
+    res["best_pos_const"] = best_c if best_c is not None else -1
+    res["val_B_best"] = res[f"val_B_pos{best_c}"]
+    va.select("feed_id", "item_id", "target").with_columns(score=pl.Series(preds[best_c])).write_parquet(
+        out / "oof_val.parquet")
+    p_te = model.predict(with_pos(xt, best_c if best_c is not None else 0.0))
+    te.select("feed_id", "item_id").with_columns(score=pl.Series(p_te, dtype=pl.Float32)).write_parquet(
+        out / "pred_test.parquet")
     imp = sorted(zip(feats, model.get_feature_importance(type="PredictionValuesChange")), key=lambda x: -x[1])
     print("top features:", [(f, round(v, 2)) for f, v in imp[:25]], flush=True)
     (out / "run.json").write_text(json.dumps({"args": vars(a), "features": feats, "metrics": res,
