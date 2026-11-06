@@ -117,6 +117,7 @@ def main() -> None:
     ap.add_argument("--predict-test", action="store_true")
     ap.add_argument("--train-mix", type=float, default=0.0, help="train batches per val batch")
     ap.add_argument("--refit-only", action="store_true", help="skip CV: refit on all of val for --epochs and predict test")
+    ap.add_argument("--set", nargs="*", default=[], help="override model cfg keys, e.g. pos_infer=10 head_fp32=true")
     a = ap.parse_args()
 
     torch.set_num_threads(4)
@@ -127,6 +128,9 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     ck = torch.load(runs / a.run / "best.pt", map_location=device)
     cfg, state = ck["cfg"], ck["ema"]
+    for kv in a.set:
+        k, v = kv.split("=", 1)
+        cfg[k] = json.loads(v)
     if a.scratch:
         torch.manual_seed(a.seed)
         state = Ranker(cfg).to(device).state_dict()

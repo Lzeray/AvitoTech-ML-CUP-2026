@@ -298,3 +298,24 @@ def test_idcg_norm_gives_a_multi_positive_feed_less_weight_per_positive():
     by_idcg = listwise_loss(s, y, m, w, norm="idcg")
     assert by_idcg.item() != pytest.approx(by_batch.item(), abs=1e-3)
     assert set_pl_loss(s.clone().requires_grad_(), y, m).requires_grad
+
+
+def test_pos_input_uses_constant_position_without_pos():
+    cfg = dict(d=32, heads=2, dropout=0.0, hist_tokens=8, hist_layers=1, cand_layers=1, use_pal=True,
+               pos_input=True, pos_infer=5)
+    model = Ranker(cfg).eval()
+    d = batch()
+    with torch.no_grad():
+        model.pos_in.weight.normal_()
+        no_pos = {k: v for k, v in d.items() if k != "pos"}
+        const = dict(d, pos=torch.full_like(d["pos"], 5))
+        assert torch.allclose(model(no_pos), model(const))
+        assert not torch.allclose(model(d), model(const))
+
+
+def test_head_fp32_gives_float32_scores_under_bf16_autocast():
+    cfg = dict(d=32, heads=2, dropout=0.0, hist_tokens=8, hist_layers=1, cand_layers=1, use_pal=True, head_fp32=True)
+    model = Ranker(cfg).eval()
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        s = model(batch())
+    assert s.dtype == torch.float32

@@ -193,6 +193,15 @@ class Ranker(nn.Module):
         self.c_blocks = nn.ModuleList(CandBlock(d, heads, dr) for _ in range(cfg["cand_layers"]))
         self.norm = nn.LayerNorm(d)
         self.head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(dr), nn.Linear(d, 1))
+        # pos_input: the train position also enters the head as an embedding, so it can interact with the candidate;
+        # at inference (val/test have no positions) a constant position `pos_infer` is plugged in instead
+        self.pos_in = nn.Embedding(300, d) if cfg.get("pos_input") else None
+        if self.pos_in is not None:
+            nn.init.zeros_(self.pos_in.weight)
+        self.pos_infer = int(cfg.get("pos_infer", 5))
+        # head_fp32: a bf16 head output has ~3 significant digits, so many candidates of a feed tie, and the metric
+        # puts tied negatives above positives
+        self.head_fp32 = bool(cfg.get("head_fp32", False))
         self.pal = nn.Embedding(300, 1) if cfg["use_pal"] else None
         if self.pal is not None:
             nn.init.zeros_(self.pal.weight)
@@ -219,7 +228,15 @@ class Ranker(nn.Module):
         c = c0
         for blk in self.c_blocks:
             c = blk(c, b["c_mask"], h, h_m)
-        return self.head(torch.cat([self.norm(c), c0], dim=-1)).squeeze(-1)
+        c_head = c0
+        if self.pos_in is not None:
+            pos = b["pos"] if "pos" in b else torch.full_like(b["c_cat"], self.pos_infer)
+            c_head = c0 + self.pos_in(pos)
+        z = torch.cat([self.norm(c), c_head], dim=-1)
+        if self.head_fp32:
+            with torch.autocast(z.device.type, enabled=False):
+                return self.head(z.float()).squeeze(-1)
+        return self.head(z).squeeze(-1)
 
     def train_logits(self, b: dict) -> torch.Tensor:
         s = self(b)
