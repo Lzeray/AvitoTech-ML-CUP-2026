@@ -137,6 +137,13 @@ def main() -> None:
     meta_every = cfg.get("meta_every", 0)
     vs = val_stream(cfg, cfg["seed"]) if val_frac or meta_every else None
     meta = MetaWeights(cfg["meta_lr"], device) if meta_every else None
+    feed_w = None
+    if cfg.get("feed_weights"):  # importance weights from avito.feed_weights, so that train looks like val
+        fw = pl.read_parquet(WORK_DIR / "feed_weights" / f"{cfg['feed_weights']}.parquet")
+        dense = np.ones(int(fw["feed_id"].max()) + 1, dtype=np.float32)
+        dense[fw["feed_id"].to_numpy()] = fw["w"].to_numpy()
+        feed_w = torch.from_numpy(dense).to(device)
+        print(f"feed weights {cfg['feed_weights']}: {fw.height} feeds", flush=True)
     mix_rng = np.random.default_rng(cfg["seed"])
     model.train()
     for b in loader:
@@ -153,6 +160,9 @@ def main() -> None:
         loss_mask, loss_w = (d["c_mask"], None) if is_val else train_loss_inputs(d, cfg)
         if meta is not None:
             loss_w = meta.weights(d["pos"])
+        if feed_w is not None and not is_val:
+            fw_b = feed_w[d["feed_id"].long()][:, None]
+            loss_w = fw_b.expand_as(d["y"]) if loss_w is None else loss_w * fw_b
         loss = rank_loss(s, d["y"], loss_mask, loss_w, cfg)
         opt.zero_grad(set_to_none=True)
         loss.backward()
