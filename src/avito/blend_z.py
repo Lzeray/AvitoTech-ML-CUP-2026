@@ -10,7 +10,7 @@ import argparse
 import numpy as np
 import polars as pl
 
-from avito.data import WORK_DIR
+from avito.data import WORK_DIR, part_files
 from avito.metric import ndcg
 from avito.submission import save
 
@@ -57,7 +57,7 @@ def main() -> None:
     v = combine(val, runs, covis, "oof_val.parquet", a.covis_val)
     f, y = v["feed_id"].to_numpy(), v["target"].to_numpy()
     half = (v.join(pl.concat([pl.read_parquet(p, columns=["feed_id", "user_id"]) for p in
-                              sorted((WORK_DIR.parent / "competition" / "val" / "impressions").glob("part-*.parquet"))]),
+                              part_files("val")]),
                    on="feed_id", how="left")["user_id"].hash(seed=17) % 2 == 0).to_numpy()
     s = v["score"].to_numpy()
     print(f"val NDCG {ndcg(f, s, y):.5f} (A {ndcg(f[half], s[half], y[half]):.5f}, B {ndcg(f[~half], s[~half], y[~half]):.5f})")
