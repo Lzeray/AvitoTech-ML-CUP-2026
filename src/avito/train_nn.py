@@ -57,7 +57,9 @@ def predict(model: Ranker, batches: list[dict], device) -> pl.DataFrame:
 
 def augment(d: dict, cfg: dict) -> None:
     """Train-time augmentation, in place. aug_hist_drop=p hides each history event with probability p (from the
-    attention and from the similarity features alike); aug_emb_drop=q treats a candidate embedding as missing."""
+    attention and from the similarity features alike); aug_emb_drop=q treats a candidate embedding as missing;
+    aug_f_noise=s adds Gaussian noise of s batch standard deviations to f1-f5 (their means drift between splits);
+    aug_user_drop=r zeroes the user embedding of a feed."""
     p = cfg.get("aug_hist_drop", 0.0)
     if p:
         d["h_mask"] = d["h_mask"] & (torch.rand(d["h_mask"].shape, device=d["h_mask"].device) >= p)
@@ -66,6 +68,15 @@ def augment(d: dict, cfg: dict) -> None:
         drop = torch.rand(d["c_mask"].shape, device=d["c_mask"].device) < q
         d["c_miss"] = d["c_miss"] | drop
         d["c_emb"] = d["c_emb"].masked_fill(drop[..., None], 0)
+    sig = cfg.get("aug_f_noise", 0.0)
+    if sig:
+        f, m = d["f"], d["c_mask"][..., None]
+        std = ((f * m).pow(2).sum((0, 1)) / m.sum() - ((f * m).sum((0, 1)) / m.sum()).pow(2)).clamp(min=0).sqrt()
+        d["f"] = (f + sig * std * torch.randn_like(f)) * m
+    r = cfg.get("aug_user_drop", 0.0)
+    if r:
+        keep = torch.rand(d["user"].shape[0], device=d["user"].device) >= r
+        d["user"] = d["user"] * keep[:, None].to(d["user"].dtype)
 
 
 def val_metrics(df: pl.DataFrame) -> dict:
