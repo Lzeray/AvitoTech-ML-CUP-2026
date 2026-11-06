@@ -55,6 +55,19 @@ def predict(model: Ranker, batches: list[dict], device) -> pl.DataFrame:
     return pl.DataFrame(df)
 
 
+def augment(d: dict, cfg: dict) -> None:
+    """Train-time augmentation, in place. aug_hist_drop=p hides each history event with probability p (from the
+    attention and from the similarity features alike); aug_emb_drop=q treats a candidate embedding as missing."""
+    p = cfg.get("aug_hist_drop", 0.0)
+    if p:
+        d["h_mask"] = d["h_mask"] & (torch.rand(d["h_mask"].shape, device=d["h_mask"].device) >= p)
+    q = cfg.get("aug_emb_drop", 0.0)
+    if q:
+        drop = torch.rand(d["c_mask"].shape, device=d["c_mask"].device) < q
+        d["c_miss"] = d["c_miss"] | drop
+        d["c_emb"] = d["c_emb"].masked_fill(drop[..., None], 0)
+
+
 def val_metrics(df: pl.DataFrame) -> dict:
     # same user split as train_gbdt, so the numbers are directly comparable with cb_v1
     half = (df["user_id"].hash(seed=17) % 2 == 0).to_numpy()
@@ -155,6 +168,8 @@ def main() -> None:
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
         d = to_device(b, device)
+        if not is_val:
+            augment(d, cfg)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             s = model(d) if is_val else model.train_logits(d)  # val feeds are randomized: nothing for PAL to explain
         loss_mask, loss_w = (d["c_mask"], None) if is_val else train_loss_inputs(d, cfg)
