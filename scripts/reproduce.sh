@@ -76,7 +76,7 @@ if run_from simple; then  # one attention layer on each side, d=64, longer train
     PY="$PY" scripts/train_cfg_seeds.sh "$cfg" 43 44
   done
   PY="$PY" scripts/train_cfg_seeds.sh nn_s14_d64_b64 42 43 44  # these runs carry the seed in the name, 42 included
-  PY="$PY" scripts/train_cfg_seeds.sh nn_s23_d128_b64_lr5e4 42
+  PY="$PY" scripts/train_cfg_seeds.sh nn_s23_d128_b64_lr5e4 42 43 44
   blend3 nn_s1_d64 d64x3_cb_covis
   blend3 nn_s8_d64_long d64longx3_cb_covis
   blend3 nn_s11_d64_long400 d64long400x3_cb_covis
@@ -88,4 +88,8 @@ if run_from simple; then  # one attention layer on each side, d=64, longer train
   "$PY" -m avito.blend_z --runs nn_s14_d64_b64_s42_ft=1 nn_s14_d64_b64_s43_ft=1 nn_s23_d128_b64_lr5e4_s42_ft=1 cb_v1=0.3 \
     --covis cv_log=0.15 pos_log=0.15 --name b64x2_d128_cb_covis --save
   "$PY" -m avito.submission check "$(ls -t submissions/*_b64x2_d128_cb_covis.parquet | head -1)"
+  "$PY" -m avito.blend_z --runs nn_s14_d64_b64_s42_ft=1 nn_s14_d64_b64_s43_ft=1 nn_s14_d64_b64_s44_ft=1 \
+    nn_s23_d128_b64_lr5e4_s42_ft=1 nn_s23_d128_b64_lr5e4_s43_ft=1 nn_s23_d128_b64_lr5e4_s44_ft=1 cb_v1=0.6 \
+    --covis cv_log=0.3 pos_log=0.3 --name b64x3_d128x3_cb_covis --save
+  "$PY" -m avito.submission check "$(ls -t submissions/*_b64x3_d128x3_cb_covis.parquet | head -1)"
 fi
