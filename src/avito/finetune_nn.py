@@ -29,11 +29,8 @@ from avito.data import WORK_DIR, item_embeddings, part_files
 from avito.metric import ndcg
 from avito.nn_data import Part, TrainStream, collate, eval_batches
 from avito.nn_model import Ranker, rank_loss, train_loss_inputs
+from avito.splits import user_folds
 from avito.train_nn import predict, to_device
-
-
-def user_folds(user_id: np.ndarray, folds: int, seed: int) -> np.ndarray:
-    return (pl.Series(user_id).hash(seed=seed) % folds).to_numpy().astype(np.int64)
 
 
 def train_stream(cfg: dict, seed: int):

@@ -18,6 +18,7 @@ import polars as pl
 
 from avito.data import WORK_DIR
 from avito.metric import ndcg
+from avito.splits import user_folds
 
 ID_COLS = ["feed_id", "item_id", "user_id", "timestamp", "target", "pos"]
 
@@ -63,7 +64,7 @@ def main() -> None:
     params = dict(objective="lambdarank", metric="ndcg", eval_at=[1000], learning_rate=a.lr, num_leaves=a.leaves,
                   min_data_in_leaf=100, feature_fraction=0.7, bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
                   lambdarank_truncation_level=30, verbose=-1, num_threads=12, seed=a.seed)
-    fold = (va["user_id"].hash(seed=a.seed) % a.folds).to_numpy()
+    fold = user_folds(va["user_id"], a.folds, a.seed)
     oof = np.zeros(va.height)
     best_iters = []
     t0 = time.time()

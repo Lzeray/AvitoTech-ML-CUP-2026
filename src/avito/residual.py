@@ -27,6 +27,7 @@ import polars as pl
 
 from avito.data import WORK_DIR, part_files
 from avito.metric import ndcg_per_feed
+from avito.splits import half_a
 
 KEYS = ["feed_id", "item_id"]
 ROUNDS = (10, 25, 50, 100, 200)
@@ -94,7 +95,7 @@ def main() -> None:
     b = pf(base)
 
     users = pl.concat([pl.read_parquet(f, columns=["feed_id", "user_id"]) for f in part_files("val")])
-    half_a = set(users.filter(pl.col("user_id").hash(seed=17) % 2 == 0)["feed_id"].to_list())
+    half_a = set(users.filter(pl.Series(half_a(users["user_id"])))["feed_id"].to_list())
     half = np.array([f in half_a for f in uf])
     print(f"base {b.mean():.5f}  A {b[half].mean():.5f}  B {b[~half].mean():.5f}", flush=True)
     fold = (uid.astype(np.int64) * 2654435761 % 4294967296) % 5

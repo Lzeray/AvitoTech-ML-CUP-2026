@@ -25,6 +25,7 @@ from avito.meta_weights import MetaWeights
 from avito.metric import ndcg
 from avito.nn_data import Part, TrainStream, collate, eval_batches
 from avito.nn_model import Ranker, rank_loss, train_loss_inputs
+from avito.splits import half_a
 
 
 def to_device(b: dict, device) -> dict:
@@ -81,7 +82,7 @@ def augment(d: dict, cfg: dict) -> None:
 
 def val_metrics(df: pl.DataFrame) -> dict:
     # same user split as train_gbdt, so the numbers are directly comparable with cb_v1
-    half = (df["user_id"].hash(seed=17) % 2 == 0).to_numpy()
+    half = half_a(df["user_id"])
     f, s, y = df["feed_id"].to_numpy(), df["score"].to_numpy(), df["target"].to_numpy()
     return {"val_A": ndcg(f[half], s[half], y[half]), "val_B": ndcg(f[~half], s[~half], y[~half]), "val_all": ndcg(f, s, y)}
 
@@ -92,7 +93,7 @@ def val_stream(cfg: dict, seed: int):
     mm = item_embeddings("val")
     half = cfg.get("val_half", "A")
     # same user split as val_metrics
-    keep = [(pl.Series(p.user_id).hash(seed=17) % 2 == 0).to_numpy() if half == "A" else np.ones(p.n, dtype=bool) for p in parts]
+    keep = [half_a(p.user_id) if half == "A" else np.ones(p.n, dtype=bool) for p in parts]
     rng = np.random.default_rng(seed)
     while True:
         chunks = []

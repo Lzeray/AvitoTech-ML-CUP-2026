@@ -17,6 +17,7 @@ import polars as pl
 
 from avito.data import WORK_DIR
 from avito.metric import ndcg
+from avito.splits import half_a, user_folds
 from avito.submission import save
 
 KEYS = ["feed_id", "item_id"]
@@ -70,7 +71,7 @@ def main() -> None:
     va, feats = frame(base, a.runs, "oof_val.parquet", "val", "val_all_w5.parquet")
     y, fid = va["target"].to_numpy().astype(np.int32), va["feed_id"].to_numpy()
     X = va.select(feats).to_numpy()
-    fold = (va["user_id"].hash(seed=a.seed) % a.folds).to_numpy()
+    fold = user_folds(va["user_id"], a.folds, a.seed)
     params = dict(objective="lambdarank", metric="ndcg", eval_at=[30], learning_rate=a.lr, num_leaves=a.leaves,
                   min_data_in_leaf=200, feature_fraction=0.7, bagging_fraction=0.8, bagging_freq=1, lambda_l2=10.0,
                   lambdarank_truncation_level=30, verbose=-1, num_threads=4, seed=a.seed)
@@ -85,7 +86,7 @@ def main() -> None:
         oof[te] = m.predict(X[te], num_iteration=m.best_iteration)
         print(f"fold {k}: iter {m.best_iteration}, stack {ndcg(fid[te], oof[te], y[te]):.5f}, "
               f"{a.runs[0]} {ndcg(fid[te], va[a.runs[0]].to_numpy()[te], y[te]):.5f}", flush=True)
-    half = (va["user_id"].hash(seed=17) % 2 == 0).to_numpy()
+    half = half_a(va["user_id"])
     res = {"val_all": ndcg(fid, oof, y), "val_A": ndcg(fid[half], oof[half], y[half]), "val_B": ndcg(fid[~half], oof[~half], y[~half]),
            "iters": iters}
     print("OOF", json.dumps(res), flush=True)

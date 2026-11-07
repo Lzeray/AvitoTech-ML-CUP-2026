@@ -12,6 +12,7 @@ import polars as pl
 
 from avito.data import WORK_DIR, part_files
 from avito.metric import ndcg
+from avito.splits import half_a
 from avito.submission import save
 
 KEYS = ["feed_id", "item_id"]
@@ -56,9 +57,9 @@ def main() -> None:
     val = pl.read_parquet(runs_dir / first / "oof_val.parquet").select(*KEYS, "target")
     v = combine(val, runs, covis, "oof_val.parquet", a.covis_val)
     f, y = v["feed_id"].to_numpy(), v["target"].to_numpy()
-    half = (v.join(pl.concat([pl.read_parquet(p, columns=["feed_id", "user_id"]) for p in
-                              part_files("val")]),
-                   on="feed_id", how="left")["user_id"].hash(seed=17) % 2 == 0).to_numpy()
+    fu = pl.concat([pl.read_parquet(p, columns=["feed_id", "user_id"]) for p in part_files("val")]).sort("feed_id")
+    fids = fu["feed_id"].to_numpy()
+    half = half_a(fu["user_id"].to_numpy()[np.searchsorted(fids, f)])
     s = v["score"].to_numpy()
     print(f"val NDCG {ndcg(f, s, y):.5f} (A {ndcg(f[half], s[half], y[half]):.5f}, B {ndcg(f[~half], s[~half], y[~half]):.5f})")
     print("inputs alone:", {r: round(ndcg(f, v[r].to_numpy().astype(np.float64), y), 5) for r in runs})

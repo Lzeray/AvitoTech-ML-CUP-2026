@@ -14,6 +14,7 @@ import polars as pl
 
 from avito.data import WORK_DIR, part_files
 from avito.metric import ndcg_per_feed
+from avito.splits import half_a
 
 KEYS = ["feed_id", "item_id"]
 
@@ -48,7 +49,7 @@ def main() -> None:
         df = df.join(pl.read_parquet(runs_dir / r / "oof_val.parquet").select(*KEYS, pl.col("score").alias(r)), on=KEYS, validate="1:1")
     if a.half:
         users = pl.concat([pl.read_parquet(f, columns=["feed_id", "user_id"]) for f in part_files("val")])
-        keep = users.filter((pl.col("user_id").hash(seed=17) % 2 == 0) == (a.half == "A"))["feed_id"]
+        keep = users.filter(pl.Series(half_a(users["user_id"]) == (a.half == "A")))["feed_id"]
         df = df.filter(pl.col("feed_id").is_in(keep))
     df = df.join(pl.read_parquet(WORK_DIR / "item_stats" / "val.parquet").select(*KEYS, "st_shows"), on=KEYS, validate="1:1")
     df = df.sort("feed_id", maintain_order=True).with_columns(

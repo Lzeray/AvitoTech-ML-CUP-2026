@@ -3,7 +3,8 @@
 import numpy as np, polars as pl, lightgbm as lgb, sys
 from avito.metric import ndcg_per_feed
 from avito.data import part_files
-from avito.finetune_nn import user_folds
+from avito.splits import user_folds
+from avito.splits import half_a
 K=["feed_id","item_id"]; R="/mnt/data/avito-mlcup/runs/"; W="/mnt/data/avito-mlcup/work/"
 S3=["_s42","_s43","_s44"]
 FAM={"b64":[f"nn_s14_d64_b64{s}_ft" for s in S3],"d128":[f"nn_s23_d128_b64_lr5e4{s}_ft" for s in S3],
@@ -33,7 +34,7 @@ Z={c:d[c].to_numpy().astype(float) for c in d.columns if c.startswith(("z_","F_"
 ref=(sum(Z[f"z_{r}"] for r in FAM["b64"]+FAM["d128"])/6+.1*Z["z_cb_v1"]+.05*Z["z_cv_log"]+.05*Z["z_pos_log"])
 pf=lambda s:ndcg_per_feed(f,s,y)[1]; b=pf(ref)
 u=pl.concat([pl.read_parquet(p,columns=["feed_id","user_id"]) for p in part_files("val")])
-ha=set(u.filter(pl.col("user_id").hash(seed=17)%2==0)["feed_id"].to_list()); half=np.array([x in ha for x in uf])
+ha=set(u.filter(pl.Series(half_a(u["user_id"])))["feed_id"].to_list()); half=np.array([x in ha for x in uf])
 print(f"ref {b.mean():.5f} A {b[half].mean():.5f} B {b[~half].mean():.5f}",flush=True)
 fold=user_folds(d["user_id"].to_numpy(),5,42)
 SETS={"fam":[f"F_{x}" for x in FAM]+["z_cv_log","z_pos_log"],

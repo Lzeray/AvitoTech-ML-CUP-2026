@@ -25,6 +25,7 @@ import torch
 
 from avito.data import WORK_DIR
 from avito.metric import ndcg
+from avito.splits import half_a
 from avito.train_gbdt import ID_COLS, load_lean
 
 
@@ -97,7 +98,7 @@ def main() -> None:
     print(f"trained in {time.time() - t0:.0f}s", flush=True)
 
     fid, tgt = va["feed_id"].to_numpy(), va["target"].to_numpy()
-    half = (va["user_id"].hash(seed=17) % 2 == 0).to_numpy()
+    half = half_a(va["user_id"])
     res, preds = {}, {}
     for c in (0.0, 5.0, 10.0, 20.0, 30.0):
         preds[c] = predict(with_pos(xv, c))

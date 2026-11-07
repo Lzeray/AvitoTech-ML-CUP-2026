@@ -20,6 +20,7 @@ from catboost import CatBoostRanker, Pool
 
 from avito.data import WORK_DIR
 from avito.metric import ndcg
+from avito.splits import half_a
 
 ID_COLS = ["feed_id", "item_id", "user_id", "timestamp", "target", "pos"]
 CAT_COLS = ["category_id"]
@@ -93,7 +94,7 @@ def main() -> None:
         tr = tr.with_columns(pl.col("pos").fill_nan(300.0))
 
     # val halves by user (deterministic hash)
-    half = (va["user_id"].hash(seed=17) % 2 == 0).to_numpy()
+    half = half_a(va["user_id"])
     va_a, va_b = va.filter(half), va.filter(~half)
 
     pos_es = 0.0
@@ -147,7 +148,7 @@ def main_lean(a: argparse.Namespace, out: Path, t0: float) -> None:
     xt, te = load_lean("test", [f for f in feats if f != "pos"])
     pi = len(feats) - 1  # pos is the last column on train; val/test get a constant there
     with_pos = (lambda m, c: np.insert(m, pi, c, axis=1)) if not a.no_pos else (lambda m, c: m)
-    half = (va["user_id"].hash(seed=17) % 2 == 0).to_numpy()
+    half = half_a(va["user_id"])
 
     model = CatBoostRanker(
         loss_function=a.loss, eval_metric="NDCG:type=Base", iterations=a.iters, learning_rate=a.lr, depth=a.depth,

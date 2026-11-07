@@ -18,7 +18,7 @@ import polars as pl
 from catboost import CatBoostRanker
 
 from avito.data import WORK_DIR
-from avito.finetune_nn import user_folds
+from avito.splits import user_folds
 from avito.metric import ndcg
 from avito.train_gbdt import load, to_pool
 
