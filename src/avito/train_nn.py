@@ -80,6 +80,9 @@ def augment(d: dict, cfg: dict) -> None:
         d["user"] = d["user"] * keep[:, None].to(d["user"].dtype)
 
 
+MAX_FEED_ID = 1 << 23  # above every feed_id in the data (train max 3194226)
+
+
 def val_metrics(df: pl.DataFrame) -> dict:
     # same user split as train_gbdt, so the numbers are directly comparable with cb_v1
     half = half_a(df["user_id"])
@@ -165,7 +168,8 @@ def main() -> None:
     feed_w = None
     if cfg.get("feed_weights"):  # importance weights from avito.feed_weights, so that train looks like val
         fw = pl.read_parquet(WORK_DIR / "feed_weights" / f"{cfg['feed_weights']}.parquet")
-        dense = np.ones(int(fw["feed_id"].max()) + 1, dtype=np.float32)
+        # feeds missing from the table (e.g. too short to be scored, or past its max feed_id) keep weight 1
+        dense = np.ones(max(int(fw["feed_id"].max()), MAX_FEED_ID) + 1, dtype=np.float32)
         dense[fw["feed_id"].to_numpy()] = fw["w"].to_numpy()
         feed_w = torch.from_numpy(dense).to(device)
         print(f"feed weights {cfg['feed_weights']}: {fw.height} feeds", flush=True)
@@ -188,7 +192,7 @@ def main() -> None:
         if meta is not None:
             loss_w = meta.weights(d["pos"])
         if feed_w is not None and not is_val:
-            fw_b = feed_w[d["feed_id"].long()][:, None]
+            fw_b = feed_w[d["feed_id"].long().clamp(max=len(feed_w) - 1)][:, None]
             loss_w = fw_b.expand_as(d["y"]) if loss_w is None else loss_w * fw_b
         loss = rank_loss(s, d["y"], loss_mask, loss_w, cfg)
         opt.zero_grad(set_to_none=True)
