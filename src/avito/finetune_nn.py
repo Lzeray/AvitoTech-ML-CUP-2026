@@ -95,6 +95,7 @@ def refit_and_predict(state: dict, cfg: dict, parts: list[Part], mm, a, device, 
     keep = [np.ones(p.n, dtype=bool) for p in parts]
     for ema in train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + a.folds, tr):
         pass
+    torch.save({"cfg": cfg, "ema": ema.state_dict(), "epochs": a.epochs}, out / "refit.pt")  # the model behind pred_test
     te = predict(ema, eval_batches("test", cfg["max_hist"]), device)
     te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
 

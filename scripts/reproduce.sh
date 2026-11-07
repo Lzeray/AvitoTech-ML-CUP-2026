@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Full pipeline of the submissions on the gpu-box setup from CLAUDE.md:
 #   20261103_0654_w2base_cb_covis (public 0.37165), 20261104_2220_w2base_item_recent,
-#   20261105_0027_d64x3_cb_covis (0.37392), 20261105_1234_d64longx3_cb_covis (0.37514), 20261105_1722_d64long400x3_cb_covis.
+#   20261105_0027_d64x3_cb_covis (0.37392), 20261105_1234_d64longx3_cb_covis (0.37514), 20261105_1722_d64long400x3_cb_covis,
+#   step `simple` also: 20261106_1419_b64x3_d128x3_cb_covis (best public 0.38028, main final candidate).
+# Val folds and halves come from configs/splits (frozen polars-1.14.0 hashes, avito.splits), so any polars version works.
+# Fine-tuned runs save the refit weights (runs/<name>_ft/refit.pt) next to pred_test.parquet.
 # Needs: AVITO_DATA, AVITO_WORK, PYTHONPATH and PY as in env.sh, packages from requirements-gpu.txt, a GPU with 8 GB.
 # Takes about a day when run from scratch. Finished runs are not skipped, so restart it from the step you need:
 #   source env.sh; scripts/reproduce.sh [features|covis|catboost|nn|blend|correction|simple]
