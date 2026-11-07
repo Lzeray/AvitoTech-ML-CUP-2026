@@ -33,9 +33,9 @@ from avito.splits import user_folds
 from avito.train_nn import predict, to_device
 
 
-def train_stream(cfg: dict, seed: int):
-    """Endless train batches for --train-mix, from data workers."""
-    stream = TrainStream("train", cfg["batch_size"], cfg["max_hist"], cfg["max_cands"], seed)
+def train_stream(cfg: dict, seed: int, feeds: np.ndarray | None = None):
+    """Endless train batches for --train-mix, from data workers (only `feeds` when given)."""
+    stream = TrainStream("train", cfg["batch_size"], cfg["max_hist"], cfg["max_cands"], seed, feeds=feeds)
     return iter(DataLoader(stream, batch_size=None, num_workers=4, pin_memory=True, prefetch_factor=4,
                            persistent_workers=True, multiprocessing_context="spawn"))  # polars deadlocks after fork
 
@@ -114,6 +114,8 @@ def main() -> None:
     ap.add_argument("--scratch", action="store_true", help="random init instead of the checkpoint: randomized feeds only")
     ap.add_argument("--predict-test", action="store_true")
     ap.add_argument("--train-mix", type=float, default=0.0, help="train batches per val batch")
+    ap.add_argument("--train-feeds", default="", help="parquet with feed_id, p_random (avito.random_feeds): mix in only these")
+    ap.add_argument("--p-min", type=float, default=0.8, help="with --train-feeds: keep feeds with p_random >= this")
     ap.add_argument("--refit-only", action="store_true", help="skip CV: refit on all of val for --epochs and predict test")
     ap.add_argument("--set", nargs="*", default=[], help="override model cfg keys, e.g. pos_infer=10 head_fp32=true")
     a = ap.parse_args()
@@ -138,7 +140,11 @@ def main() -> None:
     parts = [Part(f, cfg["max_hist"]) for f in part_files("val")]
     mm = item_embeddings("val")
     part_folds = [user_folds(p.user_id, a.folds, a.seed) for p in parts]
-    tr = train_stream(cfg, a.seed + 1000) if a.train_mix > 0 else None
+    feeds = None
+    if a.train_feeds:
+        feeds = pl.read_parquet(a.train_feeds).filter(pl.col("p_random") >= a.p_min)["feed_id"].to_numpy()
+        print(f"train mix limited to {len(feeds)} feeds with p_random >= {a.p_min}", flush=True)
+    tr = train_stream(cfg, a.seed + 1000, feeds) if a.train_mix > 0 else None
 
     base = Ranker(cfg).to(device)
     base.load_state_dict(state)

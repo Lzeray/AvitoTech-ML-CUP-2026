@@ -135,9 +135,10 @@ class TrainStream(IterableDataset):
     """Endless shuffled stream of train batches. Each worker owns a disjoint slice of the shuffled part list."""
 
     def __init__(self, split: str, batch_size: int, max_hist: int, max_cands: int, seed: int, start_epoch: int = 0,
-                 from_ts: int = 0):
+                 from_ts: int = 0, feeds: np.ndarray | None = None):
         self.split, self.bs, self.max_hist, self.max_cands = split, batch_size, max_hist, max_cands
         self.seed, self.start_epoch, self.from_ts = seed, start_epoch, from_ts
+        self.feeds = None if feeds is None else np.sort(np.asarray(feeds))  # only these feed_ids (None: all)
 
     def __iter__(self):
         info = get_worker_info()
@@ -153,6 +154,8 @@ class TrainStream(IterableDataset):
                 p = Part(files[k], self.max_hist)
                 ids = rng.permutation(p.n)
                 ids = ids[p.timestamp[ids] >= self.from_ts]  # parts are not ordered by time, each spans all days
+                if self.feeds is not None:
+                    ids = ids[np.isin(p.feed_id[ids], self.feeds)]
                 for s in range(0, len(ids) - self.bs + 1, self.bs):
                     yield collate(p, ids[s:s + self.bs], mm, self.max_cands, rng)
             epoch += 1
