@@ -210,6 +210,35 @@ class Ranker(nn.Module):
         self.pal_cat = nn.Embedding(N_CAT * N_BUCKETS, 1) if cfg.get("pal_cat") else None
         if self.pal_cat is not None:
             nn.init.zeros_(self.pal_cat.weight)
+        # sem_ids: residual k-means codes of the item embedding (avito.semantic_ids), a learned embedding per level is
+        # added to candidates and history events; code K stands for a missing embedding. Centroids are a buffer, so a
+        # checkpoint carries them.
+        self.sem = None
+        if cfg.get("sem_ids"):
+            from avito.data import WORK_DIR
+            cent = torch.load(WORK_DIR / "semantic_ids" / cfg["sem_ids"], map_location="cpu")["centroids"].float()
+            self.register_buffer("sem_cent", cent)
+            n_lvl, k = cent.shape[:2]
+            self.sem = nn.ModuleList(nn.Embedding(k + 1, d) for _ in range(n_lvl))
+            for e in self.sem:
+                nn.init.normal_(e.weight, std=0.02)
+
+    @torch.no_grad()
+    @torch.autocast("cuda", enabled=False)
+    def sem_codes(self, emb: torch.Tensor, miss: torch.Tensor) -> torch.Tensor:
+        """Codes [..., levels] of raw embeddings [..., 128]; missing -> K."""
+        r = F.normalize(emb.float(), dim=-1).reshape(-1, emb.shape[-1])
+        codes = []
+        for cent in self.sem_cent:
+            a = ((cent * cent).sum(-1)[None, :] - 2 * r @ cent.T).argmin(-1)
+            r = r - cent[a]
+            codes.append(a)
+        out = torch.stack(codes, -1).view(*emb.shape[:-1], -1)
+        return out.masked_fill(miss[..., None], self.sem_cent.shape[1])
+
+    def sem_emb(self, emb: torch.Tensor, miss: torch.Tensor) -> torch.Tensor:
+        codes = self.sem_codes(emb, miss)
+        return sum(e(codes[..., i]) for i, e in enumerate(self.sem))
 
     def forward(self, b: dict) -> torch.Tensor:
         x = numeric_features(b)
@@ -219,6 +248,9 @@ class Ranker(nn.Module):
         he = F.normalize(b["h_emb"][:, :n].float(), dim=-1) * 8
         h = (self.h_emb(he) + self.ev_type(b["h_type"][:, :n]) + self.src(b["h_src"][:, :n]) +
              self.cat(b["h_cat"][:, :n]) + self.h_pos(torch.arange(h_m.shape[1], device=he.device)))
+        if self.sem is not None:
+            c0 = c0 + self.sem_emb(b["c_emb"], b["c_miss"])
+            h = h + self.sem_emb(b["h_emb"][:, :n], b["h_miss"][:, :n])
         # the user token is always valid, so attention never sees an all-masked memory
         u = self.u_emb(F.normalize(b["user"].float(), dim=-1) * 8)[:, None, :]
         h = torch.cat([u, h], dim=1)

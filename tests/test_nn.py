@@ -319,3 +319,30 @@ def test_head_fp32_gives_float32_scores_under_bf16_autocast():
     with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
         s = model(batch())
     assert s.dtype == torch.float32
+
+
+def test_sem_ids_codes_and_model(tmp_path, monkeypatch):
+    import avito.data
+    from avito.semantic_ids import kmeans
+    monkeypatch.setattr(avito.data, "WORK_DIR", tmp_path)
+    g = torch.Generator().manual_seed(0)
+    x = torch.nn.functional.normalize(torch.randn(500, 128, generator=g), dim=-1)
+    c1 = kmeans(x, 8, 5, 0)
+    c2 = kmeans(x - c1[((x[:, None] - c1[None]) ** 2).sum(-1).argmin(-1)], 8, 5, 1)
+    (tmp_path / "semantic_ids").mkdir()
+    torch.save({"centroids": torch.stack([c1, c2])}, tmp_path / "semantic_ids" / "rq.pt")
+    model = Ranker(dict(CFG, sem_ids="rq.pt")).eval()
+    d = batch()
+    codes = model.sem_codes(d["c_emb"], d["c_miss"])
+    assert codes.shape == (3, 6, 2)
+    assert codes[0, 1].tolist() == [8, 8]  # missing embedding -> extra code
+    assert (codes[~d["c_miss"]] < 8).all()
+    # level 1 is the nearest centroid of the normalized vector
+    v = torch.nn.functional.normalize(d["c_emb"][2, 0].float(), dim=-1)
+    assert codes[2, 0, 0] == ((v[None] - c1) ** 2).sum(-1).argmin()
+    s = model(d)
+    assert torch.isfinite(s).all()
+    assert "sem_cent" in model.state_dict()
+    # the codes matter: changing a level embedding changes the scores
+    torch.nn.init.normal_(model.sem[0].weight, std=1.0)
+    assert not torch.allclose(model(d), s)
