@@ -44,8 +44,12 @@ def _take(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def history_task(b: dict, k: int = 4, n_neg: int = 60, max_cut: int = 64) -> dict:
-    """A pseudo feed for each row of a batch: same keys as a real batch, index 0 of a history is the newest event."""
+def history_task(b: dict, k: int = 4, n_neg: int = 60, max_cut: int = 64, hard_neg: bool = False) -> dict:
+    """A pseudo feed for each row of a batch: same keys as a real batch, index 0 of a history is the newest event.
+
+    hard_neg (feedback prediction, as in ARGUS, Khrylchenko et al. 2025): the held-out events of the user from
+    non-target sources stay in the pseudo feed as negatives, so the model has to tell which of the items the user
+    interacted with next got a target-like action, not only which items are the user's at all."""
     B, H = b["h_mask"].shape
     dev = b["h_mask"].device
     n = b["h_mask"].sum(1)
@@ -61,7 +65,7 @@ def history_task(b: dict, k: int = 4, n_neg: int = 60, max_cut: int = 64) -> dic
     t_in = (t_idx < n[:, None]) & long_enough[:, None]
     t_idx = t_idx.clamp(max=H - 1)
     t_hash = _take(all_hash, t_idx)
-    t_ok = t_in & ~_take(b["h_miss"], t_idx) & _take(src_ok, t_idx)
+    t_ok = t_in & ~_take(b["h_miss"], t_idx)
 
     ctx_idx = (cut + k)[:, None] + torch.arange(H, device=dev)
     ctx_mask = (ctx_idx < n[:, None]) & long_enough[:, None]
@@ -75,6 +79,8 @@ def history_task(b: dict, k: int = 4, n_neg: int = 60, max_cut: int = 64) -> dic
     t_ok &= ~in_context(t_hash)
     same = t_hash[:, :, None] == t_hash[:, None, :]
     t_ok &= ~(same & torch.tril(torch.ones(k, k, dtype=torch.bool, device=dev), -1)[None]).any(-1)  # keep the newest copy
+    t_pos = t_ok & _take(src_ok, t_idx)
+    t_ok = t_ok if hard_neg else t_pos
 
     other = (torch.arange(B, device=dev)[:, None] + torch.randint(1, max(B, 2), (B, n_neg), device=dev)) % B
     n_other = n[other]
@@ -87,7 +93,7 @@ def history_task(b: dict, k: int = 4, n_neg: int = 60, max_cut: int = 64) -> dic
     c_mask = torch.cat([t_ok, neg_ok], dim=1)
     c_emb = torch.cat([_take(b["h_emb"], t_idx), b["h_emb"][other, tok]], dim=1) * c_mask[..., None]
     c_cat = torch.cat([_take(b["h_cat"], t_idx), b["h_cat"][other, tok]], dim=1) * c_mask
-    y = torch.cat([t_ok.float(), torch.zeros_like(neg_ok, dtype=torch.float)], dim=1)
+    y = torch.cat([t_pos.float(), torch.zeros_like(neg_ok, dtype=torch.float)], dim=1)
 
     def ctx(key: str) -> torch.Tensor:
         v = _take(b[key], ctx_idx)

@@ -346,3 +346,17 @@ def test_sem_ids_codes_and_model(tmp_path, monkeypatch):
     # the codes matter: changing a level embedding changes the scores
     torch.nn.init.normal_(model.sem[0].weight, std=1.0)
     assert not torch.allclose(model(d), s)
+
+
+def test_history_task_hard_negatives_keep_non_target_events_as_negatives():
+    b = _task_batch()
+    b["h_src"][:, 1::2] = 2  # every other event comes from a non-target source
+    torch.manual_seed(3)
+    soft = history_task(b, k=6, n_neg=8)
+    torch.manual_seed(3)
+    hard = history_task(b, k=6, n_neg=8, hard_neg=True)
+    assert torch.equal(soft["y"], hard["y"]), "the positives do not change"
+    t_soft, t_hard = soft["c_mask"][:, :6], hard["c_mask"][:, :6]
+    assert (t_hard & ~t_soft).any(), "non-target held-out events enter as candidates"
+    assert (hard["y"][:, :6][t_hard & ~t_soft] == 0).all()
+    assert torch.equal(hard["y"].bool(), hard["y"].bool() & hard["c_mask"])

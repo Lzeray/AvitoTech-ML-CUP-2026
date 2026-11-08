@@ -174,6 +174,9 @@ def main() -> None:
         feed_w = torch.from_numpy(dense).to(device)
         print(f"feed weights {cfg['feed_weights']}: {fw.height} feeds", flush=True)
     mix_rng = np.random.default_rng(cfg["seed"])
+    aux_w, aux_sum = cfg.get("aux_hist", 0.0), 0.0
+    if aux_w:
+        from avito.pretrain_hist import history_task
     model.train()
     for b in loader:
         if step >= cfg["max_steps"]:
@@ -195,6 +198,15 @@ def main() -> None:
             fw_b = feed_w[d["feed_id"].long().clamp(max=len(feed_w) - 1)][:, None]
             loss_w = fw_b.expand_as(d["y"]) if loss_w is None else loss_w * fw_b
         loss = rank_loss(s, d["y"], loss_mask, loss_w, cfg)
+        if aux_w and not is_val:
+            # auxiliary feedback prediction on the user's own history (avito.pretrain_hist.history_task, hard_neg):
+            # a pseudo feed of the next held-out events, target-like sources are positives
+            da = history_task(d, cfg.get("aux_k", 16), cfg.get("aux_neg", 32), hard_neg=cfg.get("aux_hard", True))
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                sa = model(da)
+            aux = rank_loss(sa, da["y"], da["c_mask"], None, cfg)
+            loss = loss + aux_w * aux
+            aux_sum += aux.item()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
@@ -212,6 +224,9 @@ def main() -> None:
             dt = time.time() - t_log
             rec = {"step": step, "loss": loss_sum / n_sum, "lr": lr_at(step), "feeds_per_s": feeds / dt,
                    "vram_gb": torch.cuda.max_memory_allocated() / 2**30, "elapsed": time.time() - t0}
+            if aux_w:
+                rec["aux"] = aux_sum / n_sum
+                aux_sum = 0.0
             print(json.dumps({k: round(v, 4) for k, v in rec.items()}), flush=True)
             if meta is not None:
                 rec["meta_w"] = meta.log_w.exp().tolist()
