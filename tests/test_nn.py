@@ -360,3 +360,18 @@ def test_history_task_hard_negatives_keep_non_target_events_as_negatives():
     assert (t_hard & ~t_soft).any(), "non-target held-out events enter as candidates"
     assert (hard["y"][:, :6][t_hard & ~t_soft] == 0).all()
     assert torch.equal(hard["y"].bool(), hard["y"].bool() & hard["c_mask"])
+
+
+def test_time_emb_hour_and_weekend_and_zero_start():
+    model = Ranker(dict(CFG, time_emb=True)).eval()
+    base = Ranker(CFG).eval()
+    base.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("t_")})
+    # 2026-09-26 00:30 MSK is a Saturday (val starts Tue 2026-09-22 00:00 MSK = 1790024400 - 48 s)
+    sat = 1790024448 + 4 * 86400 + 1800
+    d = dict(batch(), ts=torch.tensor([sat, sat - 2 * 86400, sat + 13 * 3600]))
+    with torch.no_grad():
+        assert torch.allclose(model(d), base(d))  # zero-initialised: same as the plain model
+        model.t_hour.weight.copy_(torch.arange(24.0)[:, None].expand(24, 16))
+        model.t_wend.weight.copy_(torch.tensor([0.0, 100.0])[:, None].expand(2, 16))
+        e = model.time_emb(d["ts"])[:, 0]
+    assert e.tolist() == [100.0 + 0, 0.0 + 0, 100.0 + 13]  # Sat 00h, Thu 00h, Sat 13h

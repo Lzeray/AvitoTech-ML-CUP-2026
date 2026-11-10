@@ -213,6 +213,14 @@ class Ranker(nn.Module):
         # sem_ids: residual k-means codes of the item embedding (avito.semantic_ids), a learned embedding per level is
         # added to candidates and history events; code K stands for a missing embedding. Centroids are a buffer, so a
         # checkpoint carries them.
+        # time_emb: hour of day (Moscow time) and a weekend flag of the feed, added to the user token and to every
+        # candidate, zero-initialised so training starts from the plain model. The model has no other notion of time;
+        # val is Tue and Thu only, test is Sat-Tue (public, the first 30% by time, is mostly the weekend)
+        self.t_hour = nn.Embedding(24, d) if cfg.get("time_emb") else None
+        self.t_wend = nn.Embedding(2, d) if cfg.get("time_emb") else None
+        if self.t_hour is not None:
+            nn.init.zeros_(self.t_hour.weight)
+            nn.init.zeros_(self.t_wend.weight)
         self.sem = None
         if cfg.get("sem_ids"):
             from avito.data import WORK_DIR
@@ -240,6 +248,13 @@ class Ranker(nn.Module):
         codes = self.sem_codes(emb, miss)
         return sum(e(codes[..., i]) for i, e in enumerate(self.sem))
 
+    def time_emb(self, ts: torch.Tensor) -> torch.Tensor:
+        """[B] unix seconds -> [B, d]. Days start at 21:00 UTC (midnight Moscow time); 1970-01-01 was a Thursday."""
+        t = ts + 3 * 3600
+        hour = torch.div(t, 3600, rounding_mode="floor") % 24
+        weekday = (torch.div(t, 86400, rounding_mode="floor") + 3) % 7  # Monday = 0
+        return self.t_hour(hour) + self.t_wend((weekday >= 5).long())
+
     def forward(self, b: dict) -> torch.Tensor:
         x = numeric_features(b)
         c0 = self.num(x) + self.c_emb(F.normalize(b["c_emb"].float(), dim=-1) * 8) + self.cat(b["c_cat"])
@@ -253,6 +268,9 @@ class Ranker(nn.Module):
             h = h + self.sem_emb(b["h_emb"][:, :n], b["h_miss"][:, :n])
         # the user token is always valid, so attention never sees an all-masked memory
         u = self.u_emb(F.normalize(b["user"].float(), dim=-1) * 8)[:, None, :]
+        if self.t_hour is not None:
+            te = self.time_emb(b["ts"])[:, None, :]
+            c0, u = c0 + te, u + te
         h = torch.cat([u, h], dim=1)
         h_m = torch.cat([torch.ones_like(h_m[:, :1]), h_m], dim=1)
         for blk in self.h_blocks:

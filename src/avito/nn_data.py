@@ -109,6 +109,7 @@ def collate(p: Part, ids: np.ndarray, mm: np.memmap, max_cands: int = 0, rng: np
         "feed_id": torch.from_numpy(p.feed_id[ids].astype(np.int32)),
         "user_id": torch.from_numpy(p.user_id[ids].astype(np.int32)),
         "user": torch.from_numpy(p.user[ids]),
+        "ts": torch.from_numpy(p.timestamp[ids].astype(np.int64)),  # unix seconds of the feed
         "item_id": torch.from_numpy(cand("item_id", np.int32)),
         "c_emb": torch.from_numpy(c_emb),
         "c_mask": torch.from_numpy(c_mask),
