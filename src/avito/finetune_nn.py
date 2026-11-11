@@ -50,6 +50,8 @@ def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.nd
     model = Ranker(cfg).to(device)
     model.load_state_dict(state)
     ema = copy.deepcopy(model).eval().requires_grad_(False)
+    if model.id_emb is not None:  # val items recur across user folds: a trainable id table could carry labels between them
+        model.id_emb.requires_grad_(False)
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=cfg["weight_decay"], fused=True)
     step = 0

@@ -133,10 +133,19 @@ def main() -> None:
     if cfg.get("init_from"):  # weights from avito.pretrain_hist
         model.load_state_dict(torch.load(WORK_DIR.parent / "runs" / cfg["init_from"] / "pre.pt", map_location=device)["ema"])
     ema = copy.deepcopy(model).eval().requires_grad_(False)
-    decay_p = [p for p in model.parameters() if p.ndim >= 2]
+    # id_reset_every (MEDA, Liu et al. 2023/2024, arXiv 2305.19531 and 2407.01607): the learned item_id table memorises
+    # train labels, and from the second pass the rest of the model fits to the memorised rows (s44 overtook the base at
+    # 60k-90k steps, then fell by 0.003 from 100k). The table, its Adam state and its EMA copy are reset to zero every
+    # N steps (one pass over train is ~49.2k steps at batch 64), so rows never carry labels of the feeds seen again.
+    # id_lr: a constant learning rate for the table, so it is relearnt in the late passes too, when the cosine lr is low.
+    id_w = model.id_emb.weight if model.id_emb is not None and (cfg.get("id_lr") or cfg.get("id_reset_every")) else None
+    decay_p = [p for p in model.parameters() if p.ndim >= 2 and p is not id_w]
     other_p = [p for p in model.parameters() if p.ndim < 2]
-    opt = torch.optim.AdamW([{"params": decay_p, "weight_decay": cfg["weight_decay"]},
-                             {"params": other_p, "weight_decay": 0.0}], lr=cfg["lr"], fused=True)
+    groups = [{"params": decay_p, "weight_decay": cfg["weight_decay"]}, {"params": other_p, "weight_decay": 0.0}]
+    if id_w is not None:
+        groups.append({"params": [id_w], "weight_decay": 0.0, "name": "id"})
+    opt = torch.optim.AdamW(groups, lr=cfg["lr"], fused=True)
+    id_reset = int(cfg.get("id_reset_every", 0))
 
     step, best = 0, -1.0
     if a.resume and (out / "last.pt").exists():
@@ -185,7 +194,14 @@ def main() -> None:
         if is_val:
             b = next(vs)
         for g in opt.param_groups:
-            g["lr"] = lr_at(step)
+            g["lr"] = (cfg["id_lr"] * min(1.0, (step + 1) / cfg["warmup_steps"]) if g.get("name") == "id" and cfg.get("id_lr")
+                       else lr_at(step))
+        if id_reset and step and step % id_reset == 0:
+            with torch.no_grad():
+                model.id_emb.weight.zero_()
+                ema.id_emb.weight.zero_()
+            opt.state.pop(id_w, None)
+            print(f"step {step}: item_id table reset", flush=True)
         d = to_device(b, device)
         if not is_val:
             augment(d, cfg)
