@@ -129,9 +129,13 @@ class PeriodicNumeric(nn.Module):
 
 
 class Attn(nn.Module):
-    def __init__(self, d: int, heads: int, dropout: float):
+    """Multi-head attention of x over mem. pointwise=True: SiLU weights without the softmax normalisation, summed and
+    divided by the fixed memory length (HSTU, Zhai et al. 2024; DIN also drops the softmax): the output then grows with
+    the number of matching events, an "intensity" that softmax weights, summing to one, cannot express."""
+
+    def __init__(self, d: int, heads: int, dropout: float, pointwise: bool = False):
         super().__init__()
-        self.h, self.dropout = heads, dropout
+        self.h, self.dropout, self.pointwise = heads, dropout, pointwise
         self.q, self.kv = nn.Linear(d, d, bias=False), nn.Linear(d, 2 * d, bias=False)
         self.out = nn.Linear(d, d)
 
@@ -141,8 +145,14 @@ class Attn(nn.Module):
         k, v = self.kv(mem).chunk(2, dim=-1)
         k = k.view(b, mem.shape[1], self.h, -1).transpose(1, 2)
         v = v.view(b, mem.shape[1], self.h, -1).transpose(1, 2)
-        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mem_mask[:, None, None, :],
-                                           dropout_p=self.dropout if self.training else 0.0)
+        if self.pointwise:
+            a = F.silu(q @ k.transpose(-1, -2) * q.shape[-1] ** -0.5) * mem_mask[:, None, None, :]
+            if self.training and self.dropout:
+                a = F.dropout(a, self.dropout)
+            y = (a @ v) / mem.shape[1]
+        else:
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mem_mask[:, None, None, :],
+                                               dropout_p=self.dropout if self.training else 0.0)
         return self.out(y.transpose(1, 2).reshape(b, n, d))
 
 
@@ -163,14 +173,23 @@ class HistBlock(nn.Module):
 
 
 class CandBlock(nn.Module):
-    def __init__(self, d: int, heads: int, dropout: float):
+    def __init__(self, d: int, heads: int, dropout: float, cross_pw: bool = False):
         super().__init__()
         self.n1, self.nm, self.cross = nn.LayerNorm(d), nn.LayerNorm(d), Attn(d, heads, dropout)
+        # cross_pw: a pointwise (HSTU-style) cross-attention to the history next to the softmax one; its output layer
+        # starts at zero, so training starts from the plain model
+        self.cross_pw = Attn(d, heads, dropout, pointwise=True) if cross_pw else None
+        if self.cross_pw is not None:
+            nn.init.zeros_(self.cross_pw.out.weight)
+            nn.init.zeros_(self.cross_pw.out.bias)
         self.n2, self.self_a = nn.LayerNorm(d), Attn(d, heads, dropout)
         self.n3, self.f = nn.LayerNorm(d), FFN(d, dropout)
 
     def forward(self, c, c_m, h, h_m):
-        c = c + self.cross(self.n1(c), self.nm(h), h_m)
+        y, hm = self.n1(c), self.nm(h)
+        c = c + self.cross(y, hm, h_m)
+        if self.cross_pw is not None:
+            c = c + self.cross_pw(y, hm, h_m)
         y = self.n2(c)
         c = c + self.self_a(y, y, c_m)
         return c + self.f(self.n3(c))
@@ -190,7 +209,7 @@ class Ranker(nn.Module):
         self.src = nn.Embedding(N_SRC, d)
         self.h_pos = nn.Embedding(self.hist_tokens, d)
         self.h_blocks = nn.ModuleList(HistBlock(d, heads, dr) for _ in range(cfg["hist_layers"]))
-        self.c_blocks = nn.ModuleList(CandBlock(d, heads, dr) for _ in range(cfg["cand_layers"]))
+        self.c_blocks = nn.ModuleList(CandBlock(d, heads, dr, bool(cfg.get("cross_pw"))) for _ in range(cfg["cand_layers"]))
         self.norm = nn.LayerNorm(d)
         self.head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(dr), nn.Linear(d, 1))
         # pos_input: the train position also enters the head as an embedding, so it can interact with the candidate;

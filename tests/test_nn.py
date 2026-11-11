@@ -452,3 +452,31 @@ def test_pal_drop_switches_the_position_term_off_per_feed_in_training_only():
     model.pal_drop = 0.0
     torch.manual_seed(0)
     assert not torch.allclose(model.train_logits(d), s_plain)
+
+
+def test_cross_pw_zero_start_equivariant_and_counts_matches():
+    torch.manual_seed(0)
+    model = Ranker(dict(CFG, cross_pw=True)).eval()
+    base = Ranker(CFG).eval()
+    base.load_state_dict({k: v for k, v in model.state_dict().items() if ".cross_pw." not in k})
+    d = batch()
+    with torch.no_grad():
+        assert torch.allclose(model(d), base(d))  # zero-initialised output layer: the plain model
+        for blk in model.c_blocks:
+            torch.nn.init.normal_(blk.cross_pw.out.weight, std=0.5)
+        s = model(d)
+    assert not torch.allclose(s, base(d))
+    perm = torch.tensor([1, 0, 3, 2, 5, 4])
+    d2 = dict(d)
+    for k in ("c_mask", "c_miss", "c_emb", "c_cat", "f", "pos"):
+        d2[k] = d[k][:, perm]
+    with torch.no_grad():
+        assert torch.allclose(model(d2), s[:, perm], atol=1e-4)
+    # unlike softmax, pointwise attention to a memory of k identical tokens grows with k
+    a = Ranker(dict(CFG, cross_pw=True)).c_blocks[0].cross_pw.eval()
+    torch.nn.init.normal_(a.out.weight)
+    x, mem = torch.randn(1, 1, 16), torch.randn(1, 1, 16).expand(1, 4, 16)
+    m1, m4 = torch.tensor([[True, False, False, False]]), torch.ones(1, 4, dtype=torch.bool)
+    with torch.no_grad():
+        y1, y4 = a(x, mem, m1) - a.out.bias, a(x, mem, m4) - a.out.bias
+    assert torch.allclose(y4, 4 * y1, atol=1e-5)
