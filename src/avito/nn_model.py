@@ -203,6 +203,10 @@ class Ranker(nn.Module):
         # puts tied negatives above positives
         self.head_fp32 = bool(cfg.get("head_fp32", False))
         self.pal = nn.Embedding(300, 1) if cfg["use_pal"] else None
+        # pal_drop=p: observation dropout (Zhang et al., "Towards Disentangling Relevance and Bias in Unbiased Learning
+        # to Rank", 2022): the position terms are switched off for a random share p of the train feeds, so the click
+        # head cannot leave relevance that correlates with the prod position to the position tower
+        self.pal_drop = float(cfg.get("pal_drop", 0.0))
         if self.pal is not None:
             nn.init.zeros_(self.pal.weight)
         # the position effect differs by category (val/train positive rate ratio 0.60-0.83), also dropped at inference
@@ -346,10 +350,14 @@ class Ranker(nn.Module):
 
     def train_logits(self, b: dict, with_prod: bool = False):
         s, z = self(b, return_z=True)
+        bias = torch.zeros_like(s)
         if self.pal is not None:
-            s = s + self.pal(b["pos"]).squeeze(-1)
+            bias = bias + self.pal(b["pos"]).squeeze(-1)
         if self.pal_cat is not None:
-            s = s + self.pal_cat(b["c_cat"] * N_BUCKETS + bucketize(b["pos"])).squeeze(-1)
+            bias = bias + self.pal_cat(b["c_cat"] * N_BUCKETS + bucketize(b["pos"])).squeeze(-1)
+        if self.pal_drop > 0 and self.training:
+            bias = bias * (torch.rand(s.shape[0], 1, device=s.device) >= self.pal_drop)
+        s = s + bias
         if self.pal_terminal is not None:
             s = s + self.pal_terminal * b["terminal"]
         if with_prod:

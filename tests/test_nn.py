@@ -436,3 +436,19 @@ def test_prod_aux_head_only_in_train_logits_and_num_keep_masks_features():
         assert not torch.allclose(masked(d), a)
     finally:
         nn_model.numeric_features = orig
+
+
+def test_pal_drop_switches_the_position_term_off_per_feed_in_training_only():
+    d = batch()
+    d["terminal"] = torch.zeros_like(d["c_mask"])
+    model = Ranker(dict(CFG, pal_drop=1.0))
+    torch.nn.init.normal_(model.pal.weight)
+    model.train()
+    torch.manual_seed(0)
+    s_train = model.train_logits(d)
+    torch.manual_seed(0)
+    s_plain = model(d)
+    assert torch.allclose(s_train, s_plain)  # p=1: no position term at all
+    model.pal_drop = 0.0
+    torch.manual_seed(0)
+    assert not torch.allclose(model.train_logits(d), s_plain)
