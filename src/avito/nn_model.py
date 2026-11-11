@@ -231,6 +231,35 @@ class Ranker(nn.Module):
             for e in self.sem:
                 nn.init.normal_(e.weight, std=0.02)
 
+        # id_vocab: a learned embedding of the global item_id (avito.item_vocab) for candidates and history events, the
+        # collaborative signal the content embedding lacks. Row 0 (unknown id, dropped id) is a fixed zero and the table
+        # starts at zero, so ids never seen in training (most val/test items are new) add nothing and the start is
+        # the plain model. id_drop hides an id in training so the model also learns to rank without it.
+        self.id_emb = None
+        if cfg.get("id_vocab"):
+            import numpy as np
+            from avito.data import WORK_DIR
+            v = torch.from_numpy(np.load(WORK_DIR / "item_vocab" / f"{cfg['id_vocab']}.npy").astype(np.int64))
+            self.register_buffer("id_vocab", v)
+            k = int(cfg.get("id_dim", 32))
+            self.id_emb = nn.Embedding(len(v) + 1, k, padding_idx=0)
+            nn.init.zeros_(self.id_emb.weight)
+            self.id_proj = nn.Linear(k, d, bias=False)
+            self.id_drop = float(cfg.get("id_drop", 0.25))
+
+    def id_rows(self, ids: torch.Tensor) -> torch.Tensor:
+        """Vocabulary row of each id: 1 + index, 0 when the id is unknown (or dropped in training)."""
+        v = self.id_vocab
+        ids = ids.long()
+        i = torch.searchsorted(v, ids).clamp(max=len(v) - 1)
+        r = torch.where((v[i] == ids) & (ids > 0), i + 1, 0)
+        if self.training and self.id_drop > 0:
+            r = r.masked_fill(torch.rand(r.shape, device=r.device) < self.id_drop, 0)
+        return r
+
+    def id_vec(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.id_proj(self.id_emb(self.id_rows(ids)))
+
     @torch.no_grad()
     @torch.autocast("cuda", enabled=False)
     def sem_codes(self, emb: torch.Tensor, miss: torch.Tensor) -> torch.Tensor:
@@ -266,6 +295,9 @@ class Ranker(nn.Module):
         if self.sem is not None:
             c0 = c0 + self.sem_emb(b["c_emb"], b["c_miss"])
             h = h + self.sem_emb(b["h_emb"][:, :n], b["h_miss"][:, :n])
+        if self.id_emb is not None:
+            c0 = c0 + self.id_vec(b["item_id"])
+            h = h + self.id_vec(b["h_item"][:, :n])
         # the user token is always valid, so attention never sees an all-masked memory
         u = self.u_emb(F.normalize(b["user"].float(), dim=-1) * 8)[:, None, :]
         if self.t_hour is not None:

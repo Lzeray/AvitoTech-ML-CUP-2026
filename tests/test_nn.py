@@ -375,3 +375,27 @@ def test_time_emb_hour_and_weekend_and_zero_start():
         model.t_wend.weight.copy_(torch.tensor([0.0, 100.0])[:, None].expand(2, 16))
         e = model.time_emb(d["ts"])[:, 0]
     assert e.tolist() == [100.0 + 0, 0.0 + 0, 100.0 + 13]  # Sat 00h, Thu 00h, Sat 13h
+
+
+def test_id_emb_lookup_zero_start_and_unknown_ids(tmp_path, monkeypatch):
+    import numpy as np
+    import avito.data
+    monkeypatch.setattr(avito.data, "WORK_DIR", tmp_path)
+    (tmp_path / "item_vocab").mkdir()
+    np.save(tmp_path / "item_vocab" / "v.npy", np.array([5, 9, 20], dtype=np.int32))
+    model = Ranker(dict(CFG, id_vocab="v", id_dim=4, id_drop=0.0)).eval()
+    base = Ranker(CFG).eval()
+    base.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("id_")})
+    d = batch()
+    d["item_id"] = torch.tensor([[5, 9, 20, 7, 0, 5]] * 3, dtype=torch.int32) * d["c_mask"]
+    d["h_item"] = torch.full(d["h_mask"].shape, 9, dtype=torch.int32) * d["h_mask"]
+    assert model.id_rows(d["item_id"])[0].tolist() == [1, 2, 3, 0, 0, 1]  # 7 is not in the vocabulary, 0 is "no id"
+    with torch.no_grad():
+        assert torch.allclose(model(d), base(d))  # zero table: same as the plain model
+        model.id_emb.weight[2:].normal_()  # rows of ids 9 and 20; row 1 (id 5) and row 0 stay zero
+        s = model(d)
+    assert not torch.allclose(s, base(d))
+    assert model.id_emb.weight[0].abs().sum() == 0
+    # dropping in training maps ids to row 0
+    model.train(); model.id_drop = 1.0
+    assert (model.id_rows(d["item_id"]) == 0).all()

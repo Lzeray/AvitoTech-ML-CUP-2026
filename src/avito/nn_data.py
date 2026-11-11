@@ -10,7 +10,8 @@ from torch.utils.data import IterableDataset, get_worker_info
 from avito.data import flat_list, item_embeddings, part_files
 
 CAND = ["item_id", "category_id", "f1", "f2", "f3", "f4", "f5", "item_id__embedding_idx"]
-HIST = ["history__category_id", "history__event_type", "history__event_source", "history__item_id__embedding_idx"]
+HIST = ["history__category_id", "history__event_type", "history__event_source", "history__item_id__embedding_idx",
+        "history__item_id"]
 F_COLS = ["f1", "f2", "f3", "f4", "f5"]
 
 
@@ -122,6 +123,7 @@ def collate(p: Part, ids: np.ndarray, mm: np.memmap, max_cands: int = 0, rng: np
         "h_cat": torch.from_numpy(hist("history__category_id", np.int64)),
         "h_type": torch.from_numpy(hist("history__event_type", np.int64)),
         "h_src": torch.from_numpy(hist("history__event_source", np.int64)),
+        "h_item": torch.from_numpy(hist("history__item_id", np.int32)),
     }
     if has_y:
         out["y"] = torch.from_numpy(cand("target", np.float32))
