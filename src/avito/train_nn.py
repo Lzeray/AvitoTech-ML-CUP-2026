@@ -24,7 +24,7 @@ from avito.data import WORK_DIR, item_embeddings, part_files
 from avito.meta_weights import MetaWeights
 from avito.metric import ndcg
 from avito.nn_data import Part, TrainStream, collate, eval_batches
-from avito.nn_model import Ranker, rank_loss, train_loss_inputs
+from avito.nn_model import Ranker, prod_order_loss, rank_loss, train_loss_inputs
 from avito.splits import half_a
 
 
@@ -189,8 +189,12 @@ def main() -> None:
         d = to_device(b, device)
         if not is_val:
             augment(d, cfg)
+        prod_w = cfg.get("prod_aux", 0.0) if not is_val else 0.0
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            s = model(d) if is_val else model.train_logits(d)  # val feeds are randomized: nothing for PAL to explain
+            if prod_w:
+                s, sp = model.train_logits(d, with_prod=True)
+            else:
+                s = model(d) if is_val else model.train_logits(d)  # val feeds are randomized: nothing for PAL to explain
         loss_mask, loss_w = (d["c_mask"], None) if is_val else train_loss_inputs(d, cfg)
         if meta is not None:
             loss_w = meta.weights(d["pos"])
@@ -198,6 +202,10 @@ def main() -> None:
             fw_b = feed_w[d["feed_id"].long().clamp(max=len(feed_w) - 1)][:, None]
             loss_w = fw_b.expand_as(d["y"]) if loss_w is None else loss_w * fw_b
         loss = rank_loss(s, d["y"], loss_mask, loss_w, cfg)
+        if prod_w:
+            pl_aux = prod_order_loss(sp, d["pos"], d["c_mask"])
+            loss = loss + prod_w * pl_aux
+            aux_sum += pl_aux.item()
         if aux_w and not is_val:
             # auxiliary feedback prediction on the user's own history (avito.pretrain_hist.history_task, hard_neg):
             # a pseudo feed of the next held-out events, target-like sources are positives
@@ -224,7 +232,7 @@ def main() -> None:
             dt = time.time() - t_log
             rec = {"step": step, "loss": loss_sum / n_sum, "lr": lr_at(step), "feeds_per_s": feeds / dt,
                    "vram_gb": torch.cuda.max_memory_allocated() / 2**30, "elapsed": time.time() - t0}
-            if aux_w:
+            if aux_w or cfg.get("prod_aux"):
                 rec["aux"] = aux_sum / n_sum
                 aux_sum = 0.0
             print(json.dumps({k: round(v, 4) for k, v in rec.items()}), flush=True)

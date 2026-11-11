@@ -6,7 +6,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from avito.pretrain_hist import history_task  # noqa: E402
-from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, lambda_loss, listwise_loss, numeric_features, set_pl_loss, train_loss_inputs  # noqa: E402
+from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, lambda_loss, listwise_loss, numeric_features, prod_order_loss, set_pl_loss, train_loss_inputs  # noqa: E402
 
 CFG = {"d": 16, "heads": 2, "dropout": 0.0, "hist_tokens": 8, "hist_layers": 1, "cand_layers": 1, "use_pal": True}
 
@@ -399,3 +399,40 @@ def test_id_emb_lookup_zero_start_and_unknown_ids(tmp_path, monkeypatch):
     # dropping in training maps ids to row 0
     model.train(); model.id_drop = 1.0
     assert (model.id_rows(d["item_id"]) == 0).all()
+
+
+def test_prod_order_loss_prefers_the_production_order_and_ignores_padding():
+    pos = torch.tensor([[0, 1, 2, 3, 0], [5, 2, 9, 0, 0]])
+    mask = torch.tensor([[True, True, True, True, False], [True, True, True, False, False]])
+    good = torch.tensor([[3.0, 2.0, 1.0, 0.0, 9.0], [2.0, 3.0, 1.0, 7.0, 7.0]])  # higher score = earlier position
+    bad = torch.tensor([[0.0, 1.0, 2.0, 3.0, -9.0], [2.0, 1.0, 3.0, -7.0, 7.0]])
+    assert prod_order_loss(good, pos, mask) < prod_order_loss(bad, pos, mask)
+    # the padding scores do not matter
+    g2 = good.clone(); g2[0, 4] = -50.0; g2[1, 3:] = 123.0
+    assert torch.allclose(prod_order_loss(good, pos, mask), prod_order_loss(g2, pos, mask))
+    # exact value for one feed of two candidates: -log softmax of the first
+    s = torch.tensor([[1.0, 0.0]]); p = torch.tensor([[0, 1]]); m = torch.ones(1, 2, dtype=torch.bool)
+    assert torch.allclose(prod_order_loss(s, p, m), -(torch.log_softmax(s, 1)[0, 0] + 0.0) / 2)
+
+
+def test_prod_aux_head_only_in_train_logits_and_num_keep_masks_features():
+    d = batch()
+    d["terminal"] = torch.zeros_like(d["c_mask"])
+    model = Ranker(dict(CFG, prod_aux=0.3)).eval()
+    s, sp = model.train_logits(d, with_prod=True)
+    assert s.shape == sp.shape == d["c_mask"].shape and torch.isfinite(sp).all()
+    assert torch.allclose(model(d), model(d, return_z=True)[0])
+    masked = Ranker(dict(CFG, num_keep="f")).eval()
+    assert masked.num_mask.sum() == 5 + 3 + 5 + 5
+    # with the mask, changing a similarity column (u_cos, column 5) does not change the scores
+    from avito import nn_model
+    orig = nn_model.numeric_features
+    try:
+        nn_model.numeric_features = lambda b: orig(b)
+        a = masked(d)
+        nn_model.numeric_features = lambda b: orig(b) + torch.nn.functional.one_hot(torch.tensor(5), orig(b).shape[-1]) * 3.0
+        assert torch.allclose(masked(d), a)
+        nn_model.numeric_features = lambda b: orig(b) + torch.nn.functional.one_hot(torch.tensor(0), orig(b).shape[-1]) * 3.0
+        assert not torch.allclose(masked(d), a)
+    finally:
+        nn_model.numeric_features = orig

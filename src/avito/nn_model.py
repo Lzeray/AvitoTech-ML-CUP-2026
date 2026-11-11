@@ -246,6 +246,22 @@ class Ranker(nn.Module):
             nn.init.zeros_(self.id_emb.weight)
             self.id_proj = nn.Linear(k, d, bias=False)
             self.id_drop = float(cfg.get("id_drop", 0.25))
+        # prod_aux: a second head on the same candidate representation learns the production ranker's order of the
+        # train feed (Plackett-Luce over `pos`), a dense teacher signal: the prod model saw far more data and features.
+        # Only the click head is used at inference.
+        self.prod_head = None
+        if cfg.get("prod_aux"):
+            self.prod_head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, 1))
+        # num_keep="f": the hand-made numeric features are hidden except f1-f5 (value, z, rank) and the feed-level
+        # columns, so the model has to learn candidate-history similarity through attention (a different view)
+        keep = None
+        if cfg.get("num_keep") == "f":
+            keep = torch.zeros(N_BASE + Z_COLS + RANK_COLS)
+            keep[:5] = 1
+            keep[N_BASE - 3:N_BASE] = 1
+            keep[N_BASE:N_BASE + 5] = 1
+            keep[N_BASE + Z_COLS:N_BASE + Z_COLS + 5] = 1
+        self.register_buffer("num_mask", keep, persistent=False)
 
     def id_rows(self, ids: torch.Tensor) -> torch.Tensor:
         """Vocabulary row of each id: 1 + index, 0 when the id is unknown (or dropped in training)."""
@@ -284,8 +300,10 @@ class Ranker(nn.Module):
         weekday = (torch.div(t, 86400, rounding_mode="floor") + 3) % 7  # Monday = 0
         return self.t_hour(hour) + self.t_wend((weekday >= 5).long())
 
-    def forward(self, b: dict) -> torch.Tensor:
+    def forward(self, b: dict, return_z: bool = False):
         x = numeric_features(b)
+        if self.num_mask is not None:
+            x = x * self.num_mask
         c0 = self.num(x) + self.c_emb(F.normalize(b["c_emb"].float(), dim=-1) * 8) + self.cat(b["c_cat"])
         n = self.hist_tokens
         h_m = b["h_mask"][:, :n]
@@ -317,17 +335,25 @@ class Ranker(nn.Module):
         z = torch.cat([self.norm(c), c_head], dim=-1)
         if self.head_fp32:
             with torch.autocast(z.device.type, enabled=False):
-                return self.head(z.float()).squeeze(-1)
-        return self.head(z).squeeze(-1)
+                out = self.head(z.float()).squeeze(-1)
+        else:
+            out = self.head(z).squeeze(-1)
+        return (out, z) if return_z else out
 
-    def train_logits(self, b: dict) -> torch.Tensor:
-        s = self(b)
+    def prod_logits(self, z: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(z.device.type, enabled=False):
+            return self.prod_head(z.float()).squeeze(-1)
+
+    def train_logits(self, b: dict, with_prod: bool = False):
+        s, z = self(b, return_z=True)
         if self.pal is not None:
             s = s + self.pal(b["pos"]).squeeze(-1)
         if self.pal_cat is not None:
             s = s + self.pal_cat(b["c_cat"] * N_BUCKETS + bucketize(b["pos"])).squeeze(-1)
         if self.pal_terminal is not None:
             s = s + self.pal_terminal * b["terminal"]
+        if with_prod:
+            return s, self.prod_logits(z)
         return s
 
 
@@ -427,6 +453,16 @@ def lambda_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: to
             w = w * weight[:, :, None]
     per_feed = (F.softplus(s[:, None, :] - s[:, :, None]) * w).sum((1, 2))
     return per_feed.mean()
+
+
+def prod_order_loss(s: torch.Tensor, pos: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Plackett-Luce negative log-likelihood of the production order (ascending `pos`) of the valid candidates,
+    per candidate, mean over feeds."""
+    s = s.float().masked_fill(~mask, -1e4)
+    order = torch.where(mask, pos, 1 << 20).argsort(dim=1)
+    ss, m = s.gather(1, order), mask.gather(1, order)
+    ll = ((ss - ss.flip(1).logcumsumexp(1).flip(1)) * m).sum(1) / m.sum(1).clamp(min=1)
+    return -ll.mean()
 
 
 def rank_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None, cfg: dict) -> torch.Tensor:
