@@ -24,6 +24,6 @@
   "id_vocab": "vt2",
   "id_dim": 16,
   "id_drop": 0.25,
-  "id_reset_every": 98000,
+  "id_reset_every": 100000,
   "id_lr": 0.0005
 }
