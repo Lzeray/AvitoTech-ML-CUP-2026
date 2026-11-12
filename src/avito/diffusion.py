@@ -137,7 +137,7 @@ def score_feeds(XT, deg_i, inv_du, n_users, universe, c_flat, c_off, h_flat, h_o
         su = _scores(XT, deg_i, inv_du, [x[0] for x in hw], cands, ("ps", "hy"))
         sd = _scores(XT, deg_i, inv_du, [x[1] for x in hw], cands, ("ps",))
         off = np.cumsum([0] + [len(c) for c in cands])
-        pop = deg_i[np.concatenate(cands)] / n_users
+        pop = deg_i[np.concatenate(cands)] / max(n_users, 1)  # the first train days have an empty graph
         for name, v in (("df_u_ps", su["ps"]), ("df_u_hy", su["hy"]), ("df_d_ps", sd["ps"]), ("df_pop", pop)):
             res[name] += [v[off[j]:off[j + 1]].astype(np.float32) for j in range(len(fb))]
         if (s // batch) % 500 == 0:
