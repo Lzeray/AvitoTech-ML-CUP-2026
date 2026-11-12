@@ -18,7 +18,7 @@ import numpy as np
 import polars as pl
 from catboost import CatBoostRanker, Pool
 
-from avito.data import WORK_DIR
+from avito.data import WORK_DIR, part_files
 from avito.metric import ndcg
 from avito.splits import half_a
 
@@ -32,6 +32,29 @@ def load(split: str, max_parts: int = 0) -> pl.DataFrame:
     if max_parts:
         files = files[:max_parts]
     return pl.concat([pl.read_parquet(f) for f in files]).sort("feed_id", maintain_order=True)
+
+
+EXTRA = ["df_u_ps", "df_u_hy", "df_d_ps", "df_pop"]
+
+
+def with_extra(df: pl.DataFrame, split: str, max_parts: int = 0) -> pl.DataFrame:
+    """Join the avito.diffusion sidecar features (aligned with the candidates of each impressions part) and their
+    within-feed percentile ranks; every row must find its features."""
+    files = part_files(split)[:max_parts] if max_parts else part_files(split)
+    out = []
+    for f in files:
+        imp = pl.read_parquet(f, columns=["feed_id", "item_id"])
+        sc = pl.read_parquet(WORK_DIR / "diffusion" / split / (f.name.split(".")[0] + ".parquet"), columns=["feed_id", *EXTRA])
+        if not (imp["feed_id"] == sc["feed_id"]).all():
+            raise ValueError(f"sidecar of {f.name} does not match")
+        out.append(imp.with_columns([sc[k] for k in EXTRA]).explode("item_id", *EXTRA))
+    x = pl.concat(out).with_columns([(pl.col(k).rank("average").over("feed_id") / pl.len().over("feed_id")).alias("r_" + k)
+                                     for k in EXTRA[:2]])
+    df = df.join(x, on=["feed_id", "item_id"], how="left", validate="1:1")
+    miss = df[EXTRA[0]].null_count()
+    if miss:
+        raise ValueError(f"{split}: {miss} rows without diffusion features")
+    return df
 
 
 def load_lean(split: str, feats: list[str], max_parts: int = 0) -> tuple[np.ndarray, pl.DataFrame]:
@@ -76,6 +99,7 @@ def main() -> None:
     ap.add_argument("--depth", type=int, default=8)
     ap.add_argument("--loss", default="YetiRank")
     ap.add_argument("--lean", action="store_true", help="numpy loading; category_id is used as a number")
+    ap.add_argument("--extra", action="store_true", help="add the avito.diffusion features (sidecars must exist)")
     a = ap.parse_args()
 
     out = WORK_DIR.parent / "runs" / a.name
@@ -86,6 +110,9 @@ def main() -> None:
     tr = load("train", a.train_parts)
     va = load("val")
     te = load("test")
+    if a.extra:
+        tr, va, te = with_extra(tr, "train", a.train_parts), with_extra(va, "val"), with_extra(te, "test")
+        tr, va, te = (x.sort("feed_id", maintain_order=True) for x in (tr, va, te))
     print(f"loaded train {tr.shape} val {va.shape} test {te.shape} in {time.time() - t0:.0f}s", flush=True)
 
     feats = BASELINE_FEATURES if a.features == "baseline" else [c for c in tr.columns if c not in ID_COLS]
