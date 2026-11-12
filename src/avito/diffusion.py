@@ -78,19 +78,39 @@ def build_edges(sources: list[str]) -> None:
     (out / "DONE").touch()
 
 
+_EDGES: dict = {}
+
+
+def load_edges(sources: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """All edges as numpy arrays (user_id, item, first_ts), read once per process (~4 GB for train)."""
+    key = tuple(sources)
+    if key not in _EDGES:
+        e = pl.read_parquet(edge_dir(sources) / "b*.parquet")
+        _EDGES[key] = (e["user_id"].to_numpy(), e["item"].to_numpy(), e["first_ts"].to_numpy())
+    return _EDGES[key]
+
+
 def graph(sources: list[str], cutoff: int, universe: np.ndarray) -> tuple[sp.csr_matrix, np.ndarray, np.ndarray, int]:
     """X^T (universe items x users) of the edges with first_ts < cutoff, deg(i) over those users, 1/deg(u) and the
-    number of users. deg(u) counts all items of u, inside the universe or not."""
-    uni = pl.Series("item", universe)
-    lf = pl.scan_parquet(edge_dir(sources) / "b*.parquet").filter(pl.col("first_ts") < cutoff)
-    deg = lf.group_by("user_id").agg(pl.len().alias("deg")).collect().sort("user_id")
-    e = lf.filter(pl.col("item").is_in(uni)).select("user_id", "item").collect()
-    users = deg["user_id"].to_numpy()
-    u = np.searchsorted(users, e["user_id"].to_numpy())
-    it = np.searchsorted(universe, e["item"].to_numpy())
+    number of users. deg(u) counts all items of u, inside the universe or not. Users are the user_ids with an edge
+    before the cutoff, in increasing order."""
+    U, I, T = load_edges(sources)
+    m = T < cutoff
+    Um = U[m]
+    deg_full = np.bincount(Um)
+    users = np.flatnonzero(deg_full)
+    uidx = np.full(len(deg_full), -1, np.int64)
+    uidx[users] = np.arange(len(users))
+    lut = np.full(max(int(I.max()), int(universe.max())) + 1, -1, np.int32)
+    lut[universe] = np.arange(len(universe), dtype=np.int32)
+    it = lut[I[m]]
+    keep = it >= 0
+    u = uidx[Um[keep]]
+    it = it[keep]
+    del Um, lut, keep
     XT = sp.csr_matrix((np.ones(len(u), np.float32), (it, u)), shape=(len(universe), len(users)))
     deg_i = np.asarray(XT.sum(1)).ravel()
-    return XT, deg_i, (1.0 / np.maximum(deg["deg"].to_numpy(), 1)).astype(np.float32), len(users)
+    return XT, deg_i, (1.0 / np.maximum(deg_full[users], 1)).astype(np.float32), len(users)
 
 
 def _hist_weights(h: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
