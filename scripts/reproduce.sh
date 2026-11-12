@@ -23,7 +23,7 @@ run_from() {  # true when the requested start is this step or an earlier one
   done
   return 1
 }
-big() { systemd-run --scope -q -p MemoryMax=26G -p MemorySwapMax=0 "$@"; }
+big() { systemd-run --scope -q -p MemoryMax=18G -p MemorySwapMax=0 "$@"; }
 
 if run_from features; then
   "$PY" -m avito.features --split train --max-parts 48 --workers 8
@@ -43,7 +43,7 @@ fi
 if run_from nn; then
   # base models. The first one keeps its historical run names: nn_v1 and nn_v1_ft1.
   big "$PY" -u -m avito.train_nn --name nn_v1 --config configs/nn_v1.json
-  POLARS_MAX_THREADS=4 systemd-run --scope -q -p MemoryMax=12G -p MemorySwapMax=0 "$PY" -u -m avito.finetune_nn \
+  POLARS_MAX_THREADS=4 systemd-run --scope -q -p MemoryMax=9G -p MemorySwapMax=0 "$PY" -u -m avito.finetune_nn \
     --run nn_v1 --name nn_v1_ft1 --lr 1e-4 --epochs 6 --predict-test
   PY="$PY" scripts/train_seeds.sh 43 44
   # terminal clicks with weight 2

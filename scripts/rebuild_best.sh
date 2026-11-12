@@ -6,7 +6,9 @@
 #   source env.sh; scripts/rebuild_best.sh lane2      # features, GPU lane 2: d128 seeds 42-47; then covis and cb_v1
 #   source env.sh; scripts/rebuild_best.sh diffusion  # after lane2: diffusion features (val, train by day, test),
 #                                                     # cb_v1_df, merged covis+diffusion file, diffusion NN seeds
-# The lanes wait for the data. covis and CatBoost need up to 26 GB of RAM, so lane2 runs them after lane1 is done.
+# The lanes wait for the data. gpu-box: all jobs together stay within 20 GB of RAM (owner's rule, 2026-11-12):
+# a training or fine-tune is capped at 9 GB (two lanes in parallel), covis, CatBoost (18 GB) and diffusion (19 GB)
+# run alone, after the other lane is done.
 # Finished runs (pred_test.parquet of the fine-tuned run exists) are skipped, so a lane can be restarted.
 # Progress goes to rebuild.log in the repo root, one line per finished step.
 set -euo pipefail
@@ -17,7 +19,7 @@ ROOT="$(dirname "$DATA")"; RUNS="$(dirname "$WORK")/runs"
 log() { echo "$(date '+%F %T') $*" >> rebuild.log; }
 STEP="${1:-}"
 trap 'log "$STEP FAILED at line $LINENO: $BASH_COMMAND"' ERR
-big() { systemd-run --scope -q -p MemoryMax=26G -p MemorySwapMax=0 "$@"; }
+big() { systemd-run --scope -q -p MemoryMax=18G -p MemorySwapMax=0 "$@"; }
 wait_data() { until [ -f "$ROOT/data.ok" ]; do sleep 60; done; }
 done_run() { [ -f "$RUNS/$1/pred_test.parquet" ]; }
 
@@ -31,7 +33,7 @@ soft() {  # cfg seed: fp32 head, soft fine-tune lr 2e-5, run <cfg>_s<seed>_ft2e5
   local n="$1_s$2"
   done_run "${n}_ft2e5" && { log "skip ${n}_ft2e5"; return; }
   big "$PY" -u -m avito.train_nn --name "$n" --config "configs/$1.json" --set "seed=$2" head_fp32=true > "$n.log" 2>&1
-  POLARS_MAX_THREADS=4 systemd-run --scope -q -p MemoryMax=12G -p MemorySwapMax=0 "$PY" -u -m avito.finetune_nn \
+  POLARS_MAX_THREADS=4 systemd-run --scope -q -p MemoryMax=9G -p MemorySwapMax=0 "$PY" -u -m avito.finetune_nn \
     --run "$n" --name "${n}_ft2e5" --lr 2e-5 --epochs 6 --predict-test --set head_fp32=true > "${n}_ft2e5.log" 2>&1
   log "done ${n}_ft2e5"
 }
@@ -81,7 +83,7 @@ case "${1:-}" in
     until [ -f "$ROOT/lane1.done" ] && done_run cb_v1; do sleep 120; done  # needs the RAM of the other lanes
     for s in val train test; do
       [ -f "$WORK/diffusion/$s.ok" ] && continue
-      POLARS_MAX_THREADS=8 systemd-run --scope -q -p MemoryMax=24G -p MemorySwapMax=0 "$PY" -u -m avito.diffusion --split "$s" > "diffusion_$s.log" 2>&1
+      POLARS_MAX_THREADS=8 systemd-run --scope -q -p MemoryMax=19G -p MemorySwapMax=0 "$PY" -u -m avito.diffusion --split "$s" > "diffusion_$s.log" 2>&1
       touch "$WORK/diffusion/$s.ok"; log "diffusion $s done"
     done
     "$PY" scripts/merge_covis_diffusion.py > merge_covis_diffusion.log 2>&1
