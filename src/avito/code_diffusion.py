@@ -35,12 +35,12 @@ from avito.diffusion import BUCKETS, DAY, GAP_DAYS, MSK, _scores, edge_dir, load
 from avito.metric import ndcg
 
 FEATS_C = ["dc_u_ps", "dc_pop"]
-CODEBOOK = "rq_2x1024.pt"
+CODEBOOK = "rq_2x1024.pt"  # --codebook
 
 
 def row_codes(split: str, dev) -> np.ndarray:
     """Code (c1 * K + c2) of every row of the split's embedding table; cached."""
-    path = WORK_DIR / "code_diffusion" / f"rows_{split}.npy"
+    path = WORK_DIR / "code_diffusion" / f"rows_{split}_{CODEBOOK.split('.')[0]}.npy"
     if path.exists():
         return np.load(path)
     cent = torch.load(WORK_DIR / "semantic_ids" / CODEBOOK, map_location="cpu")["centroids"].float().to(dev)
@@ -107,7 +107,10 @@ def graph(E: dict, cutoff: int, universe: np.ndarray):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="val")
+    ap.add_argument("--codebook", default=CODEBOOK)
+    ap.add_argument("--coverage-only", action="store_true", help="only report how many candidates get a path")
     a = ap.parse_args()
+    globals()["CODEBOOK"] = a.codebook
     t0 = time.time()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     sources = {"val": ["train"], "test": ["train", "val"], "train": ["train"]}[a.split]
@@ -118,6 +121,23 @@ def main() -> None:
         code_of = np.where(c >= 0, c, code_of)
     tgt = item_codes(a.split, row_codes(a.split, dev), n_items) if a.split not in sources else code_of
     print(f"codes: source items with a code {(code_of >= 0).sum()}, {time.time() - t0:.0f}s", flush=True)
+    if a.coverage_only:
+        S = load_split(a.split)
+        dfe = pl.read_parquet(WORK_DIR / "covis" / f"{a.split}_diffusion.parquet").select("df_u_ps")["df_u_ps"].to_numpy()
+        c = tgt[S["c_flat"]]
+        # codes that some source user has: the item-level edges mapped to codes
+        have = np.zeros(1, bool)
+        codes_with_edges = []
+        for k in range(BUCKETS):
+            it = pl.read_parquet(edge_dir(sources) / f"b{k}.parquet", columns=["item"])["item"].to_numpy()
+            codes_with_edges.append(np.unique(code_of[it[it < len(code_of)]]))
+        cw = np.unique(np.concatenate(codes_with_edges))
+        has_code_edge = np.isin(c, cw) & (c >= 0)
+        has_item_edge = dfe > 0
+        print(f"candidates: item-level diffusion {has_item_edge.mean():.3f}; code with edges {has_code_edge.mean():.3f}; "
+              f"code with edges but no item diffusion {(has_code_edge & ~has_item_edge).mean():.3f}; "
+              f"distinct candidate codes {len(np.unique(c[c >= 0]))} for {len(np.unique(S['c_flat']))} items", flush=True)
+        return
     E = code_edges(sources, code_of)
     print(f"code edges {len(E['U'])}, {time.time() - t0:.0f}s", flush=True)
     S = load_split(a.split)
