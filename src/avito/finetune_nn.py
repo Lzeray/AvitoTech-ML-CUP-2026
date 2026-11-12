@@ -30,12 +30,12 @@ from avito.metric import ndcg
 from avito.nn_data import Part, TrainStream, collate, eval_batches
 from avito.nn_model import Ranker, rank_loss, train_loss_inputs
 from avito.splits import user_folds
-from avito.train_nn import predict, to_device
+from avito.train_nn import extra_of, predict, to_device
 
 
 def train_stream(cfg: dict, seed: int, feeds: np.ndarray | None = None):
     """Endless train batches for --train-mix, from data workers (only `feeds` when given)."""
-    stream = TrainStream("train", cfg["batch_size"], cfg["max_hist"], cfg["max_cands"], seed, feeds=feeds)
+    stream = TrainStream("train", cfg["batch_size"], cfg["max_hist"], cfg["max_cands"], seed, feeds=feeds, extra=extra_of(cfg))
     return iter(DataLoader(stream, batch_size=None, num_workers=4, pin_memory=True, prefetch_factor=4,
                            persistent_workers=True, multiprocessing_context="spawn"))  # polars deadlocks after fork
 
@@ -98,7 +98,7 @@ def refit_and_predict(state: dict, cfg: dict, parts: list[Part], mm, a, device, 
     for ema in train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + a.folds, tr):
         pass
     torch.save({"cfg": cfg, "ema": ema.state_dict(), "epochs": a.epochs}, out / "refit.pt")  # the model behind pred_test
-    te = predict(ema, eval_batches("test", cfg["max_hist"]), device)
+    te = predict(ema, eval_batches("test", cfg["max_hist"], extra=extra_of(cfg)), device)
     te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
 
 
@@ -138,8 +138,8 @@ def main() -> None:
         state = Ranker(cfg).to(device).state_dict()
 
     t0 = time.time()
-    va = eval_batches("val", cfg["max_hist"])
-    parts = [Part(f, cfg["max_hist"]) for f in part_files("val")]
+    va = eval_batches("val", cfg["max_hist"], extra=extra_of(cfg))
+    parts = [Part(f, cfg["max_hist"], extra_of(cfg)) for f in part_files("val")]
     mm = item_embeddings("val")
     part_folds = [user_folds(p.user_id, a.folds, a.seed) for p in parts]
     feeds = None

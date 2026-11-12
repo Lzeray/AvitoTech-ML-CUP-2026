@@ -480,3 +480,28 @@ def test_cross_pw_zero_start_equivariant_and_counts_matches():
     with torch.no_grad():
         y1, y4 = a(x, mem, m1) - a.out.bias, a(x, mem, m4) - a.out.bias
     assert torch.allclose(y4, 4 * y1, atol=1e-5)
+
+
+def test_extra_feats_zero_start_equivariant_and_used():
+    from avito.nn_model import extra_inputs
+    torch.manual_seed(0)
+    cfg = dict(CFG, extra_feats=["df_u_ps", "df_pop"], extra_scale=[1e-3, 1e-2])
+    model = Ranker(cfg).eval()
+    base = Ranker(CFG).eval()
+    base.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("x_num.")})
+    d = batch()
+    d["x_extra"] = torch.rand(d["c_mask"].shape + (2,)) * 1e-2 * d["c_mask"][..., None]
+    with torch.no_grad():
+        assert torch.allclose(model(d), base(d))  # zero-initialised output: the plain model
+        torch.nn.init.normal_(model.x_num.proj.weight, std=0.5)
+        s = model(d)
+    assert not torch.allclose(s, base(d))
+    perm = torch.tensor([1, 0, 3, 2, 5, 4])
+    d2 = dict(d)
+    for k in ("c_mask", "c_miss", "c_emb", "c_cat", "f", "pos", "x_extra"):
+        d2[k] = d[k][:, perm]
+    with torch.no_grad():
+        assert torch.allclose(model(d2), s[:, perm], atol=1e-4)
+    x = extra_inputs(d["x_extra"], d["c_mask"], torch.tensor([1e-3, 1e-2]))
+    assert x.shape == d["c_mask"].shape + (6,)
+    assert torch.isfinite(x).all() and (x[~d["c_mask"]] == 0).all()

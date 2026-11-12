@@ -110,6 +110,20 @@ def numeric_features(b: dict) -> torch.Tensor:
     return torch.cat([x, z, r], dim=-1)
 
 
+@torch.no_grad()
+@torch.autocast("cuda", enabled=False)
+def extra_inputs(x: torch.Tensor, c_m: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Sidecar candidate features x[B,C,K] (raw non-negative scores) -> log1p(x / scale), its within-feed z and
+    average rank, [B,C,3K]; padding rows are zero."""
+    lg = torch.log1p(x.float().clamp(min=0) / scale) * c_m[..., None]
+    z, n = _feed_stats(lg, c_m)
+    valid = c_m[:, None, :, None]
+    below = ((lg[:, :, None, :] > lg[:, None, :, :]) & valid).sum(2).float()
+    equal = ((lg[:, :, None, :] == lg[:, None, :, :]) & valid).sum(2).float()
+    r = ((below + 0.5 * (equal - 1)) / (n - 1).clamp(min=1) * c_m[..., None]).clamp(0, 1)
+    return torch.cat([lg, z, r], dim=-1)
+
+
 class PeriodicNumeric(nn.Module):
     """Per-column periodic embedding (learned frequencies) + linear, projected to d."""
 
@@ -285,6 +299,16 @@ class Ranker(nn.Module):
             keep[N_BASE:N_BASE + 5] = 1
             keep[N_BASE + Z_COLS:N_BASE + Z_COLS + 5] = 1
         self.register_buffer("num_mask", keep, persistent=False)
+        # extra_feats: sidecar candidate features (avito.diffusion: resource diffusion over other users' histories),
+        # log1p(x / extra_scale) with within-feed z and rank, through their own periodic embedding whose output starts
+        # at zero, so training starts from the plain model. Created last: the other modules get the same init as before.
+        self.extra_feats = list(cfg.get("extra_feats") or [])
+        self.x_num = None
+        if self.extra_feats:
+            self.register_buffer("extra_scale", torch.tensor(cfg["extra_scale"], dtype=torch.float32), persistent=False)
+            self.x_num = PeriodicNumeric(3 * len(self.extra_feats), d)
+            nn.init.zeros_(self.x_num.proj.weight)
+            nn.init.zeros_(self.x_num.proj.bias)
 
     def id_rows(self, ids: torch.Tensor) -> torch.Tensor:
         """Vocabulary row of each id: 1 + index, 0 when the id is unknown (or dropped in training)."""
@@ -328,6 +352,8 @@ class Ranker(nn.Module):
         if self.num_mask is not None:
             x = x * self.num_mask
         c0 = self.num(x) + self.c_emb(F.normalize(b["c_emb"].float(), dim=-1) * 8) + self.cat(b["c_cat"])
+        if self.x_num is not None:
+            c0 = c0 + self.x_num(extra_inputs(b["x_extra"], b["c_mask"], self.extra_scale))
         n = self.hist_tokens
         h_m = b["h_mask"][:, :n]
         he = F.normalize(b["h_emb"][:, :n].float(), dim=-1) * 8

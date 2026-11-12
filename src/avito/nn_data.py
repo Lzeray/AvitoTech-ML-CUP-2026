@@ -7,7 +7,9 @@ import polars as pl
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
 
-from avito.data import flat_list, item_embeddings, part_files
+from pathlib import Path
+
+from avito.data import WORK_DIR, flat_list, item_embeddings, part_files
 
 CAND = ["item_id", "category_id", "f1", "f2", "f3", "f4", "f5", "item_id__embedding_idx"]
 HIST = ["history__category_id", "history__event_type", "history__event_source", "history__item_id__embedding_idx",
@@ -18,10 +20,10 @@ F_COLS = ["f1", "f2", "f3", "f4", "f5"]
 class Part:
     """One parquet part as flat numpy arrays."""
 
-    def __init__(self, path, max_hist: int):
+    def __init__(self, path, max_hist: int, extra: tuple[str, ...] = ()):
         schema = pl.read_parquet_schema(path)
-        extra = [c for c in ("target", "pos") if c in schema]
-        df = pl.read_parquet(path, columns=["feed_id", "timestamp", "user_id", "user_embedding"] + CAND + HIST + extra)
+        lab = [c for c in ("target", "pos") if c in schema]
+        df = pl.read_parquet(path, columns=["feed_id", "timestamp", "user_id", "user_embedding"] + CAND + HIST + lab)
         self.n = df.height
         self.timestamp = df["timestamp"].to_numpy()
         self.max_hist = max_hist
@@ -29,13 +31,25 @@ class Part:
         self.user_id = df["user_id"].to_numpy()
         self.user = np.asarray(flat_list(df["user_embedding"])[0], dtype=np.int8).reshape(self.n, 128)
         self.c, self.c_off = {}, None
-        for k in CAND + extra:
+        for k in CAND + lab:
             self.c[k], off = flat_list(df[k])
             self.c_off = off if self.c_off is None else self.c_off
         self.h, self.h_off = {}, None
         for k in HIST:
             self.h[k], off = flat_list(df[k])
             self.h_off = off if self.h_off is None else self.h_off
+        # extra candidate features from a sidecar file with one row per feed in the same order (avito.diffusion)
+        self.extra = tuple(extra)
+        if self.extra:
+            path = Path(path)
+            side = WORK_DIR / "diffusion" / path.parent.parent.name / (path.name.split(".")[0] + ".parquet")
+            sc = pl.read_parquet(side, columns=["feed_id", *self.extra])
+            if not np.array_equal(sc["feed_id"].to_numpy(), self.feed_id):
+                raise ValueError(f"{side}: feeds do not match {path.name}")
+            for k in self.extra:
+                self.c[k], off = flat_list(sc[k])
+                if not np.array_equal(off, self.c_off):
+                    raise ValueError(f"{side}: {k} is not aligned with the candidates")
 
 
 # A session that reached this position usually ends on an interaction: the last shown candidate has CTR ~0.24 against
@@ -125,6 +139,8 @@ def collate(p: Part, ids: np.ndarray, mm: np.memmap, max_cands: int = 0, rng: np
         "h_src": torch.from_numpy(hist("history__event_source", np.int64)),
         "h_item": torch.from_numpy(hist("history__item_id", np.int32)),
     }
+    if p.extra:
+        out["x_extra"] = torch.from_numpy(np.stack([cand(k, np.float32) for k in p.extra], axis=-1))
     if has_y:
         out["y"] = torch.from_numpy(cand("target", np.float32))
     if has_pos:
@@ -138,8 +154,9 @@ class TrainStream(IterableDataset):
     """Endless shuffled stream of train batches. Each worker owns a disjoint slice of the shuffled part list."""
 
     def __init__(self, split: str, batch_size: int, max_hist: int, max_cands: int, seed: int, start_epoch: int = 0,
-                 from_ts: int = 0, feeds: np.ndarray | None = None):
+                 from_ts: int = 0, feeds: np.ndarray | None = None, extra: tuple[str, ...] = ()):
         self.split, self.bs, self.max_hist, self.max_cands = split, batch_size, max_hist, max_cands
+        self.extra = tuple(extra)
         self.seed, self.start_epoch, self.from_ts = seed, start_epoch, from_ts
         self.feeds = None if feeds is None else np.sort(np.asarray(feeds))  # only these feed_ids (None: all)
 
@@ -154,7 +171,7 @@ class TrainStream(IterableDataset):
             order = np.random.default_rng([self.seed, epoch]).permutation(len(files))
             rng = np.random.default_rng([self.seed, epoch, wid + 1])
             for k in order[wid::nw]:
-                p = Part(files[k], self.max_hist)
+                p = Part(files[k], self.max_hist, self.extra)
                 ids = rng.permutation(p.n)
                 ids = ids[p.timestamp[ids] >= self.from_ts]  # parts are not ordered by time, each spans all days
                 if self.feeds is not None:
@@ -164,14 +181,14 @@ class TrainStream(IterableDataset):
             epoch += 1
 
 
-def eval_batches(split: str, max_hist: int, budget: int = 4000, max_parts: int = 0) -> list[dict]:
+def eval_batches(split: str, max_hist: int, budget: int = 4000, max_parts: int = 0, extra: tuple[str, ...] = ()) -> list[dict]:
     """All feeds of a split as CPU batches, grouped by similar candidate count (no subsampling)."""
     mm = item_embeddings(split)
     files = part_files(split)
     files = files[:max_parts] if max_parts else files
     out: list[dict] = []
     for f in files:
-        p = Part(f, max_hist)
+        p = Part(f, max_hist, extra)
         n_c = p.c_off[1:] - p.c_off[:-1]
         order = np.argsort(-n_c, kind="stable")
         s = 0

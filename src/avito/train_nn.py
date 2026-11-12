@@ -56,6 +56,11 @@ def predict(model: Ranker, batches: list[dict], device) -> pl.DataFrame:
     return pl.DataFrame(df)
 
 
+def extra_of(cfg: dict) -> tuple[str, ...]:
+    """Sidecar candidate features the model reads (cfg extra_feats, see avito.diffusion)."""
+    return tuple(cfg.get("extra_feats") or ())
+
+
 def augment(d: dict, cfg: dict) -> None:
     """Train-time augmentation, in place. aug_hist_drop=p hides each history event with probability p (from the
     attention and from the similarity features alike); aug_emb_drop=q treats a candidate embedding as missing;
@@ -92,7 +97,7 @@ def val_metrics(df: pl.DataFrame) -> dict:
 
 def val_stream(cfg: dict, seed: int):
     """Endless training batches from randomized val. val_half="A" keeps half B unseen, so B stays an honest estimate."""
-    parts = [Part(f, cfg["max_hist"]) for f in part_files("val")]
+    parts = [Part(f, cfg["max_hist"], extra_of(cfg)) for f in part_files("val")]
     mm = item_embeddings("val")
     half = cfg.get("val_half", "A")
     # same user split as val_metrics
@@ -155,7 +160,7 @@ def main() -> None:
         print(f"resumed at step {step}, best {best:.5f}", flush=True)
 
     t0 = time.time()
-    va = eval_batches("val", cfg["max_hist"])
+    va = eval_batches("val", cfg["max_hist"], extra=extra_of(cfg))
     print(f"val batches {len(va)} in {time.time() - t0:.0f}s", flush=True)
 
     def lr_at(s: int) -> float:
@@ -165,7 +170,7 @@ def main() -> None:
         return cfg["lr"] * (0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * min(t, 1.0))))
 
     stream = TrainStream("train", cfg["batch_size"], cfg["max_hist"], cfg["max_cands"], cfg["seed"], start_epoch=step,
-                         from_ts=cfg.get("train_from_ts", 0))
+                         from_ts=cfg.get("train_from_ts", 0), extra=extra_of(cfg))
     loader = DataLoader(stream, batch_size=None, num_workers=cfg["workers"], pin_memory=True, prefetch_factor=4,
                         persistent_workers=True, multiprocessing_context="spawn")  # polars deadlocks after fork
     log = open(out / "log.jsonl", "a")
@@ -278,7 +283,7 @@ def main() -> None:
     vp = predict(ema, va, device)
     vp.select("feed_id", "item_id", "target", "score").write_parquet(out / "oof_val.parquet")
     del va
-    te = predict(ema, eval_batches("test", cfg["max_hist"]), device)
+    te = predict(ema, eval_batches("test", cfg["max_hist"], extra=extra_of(cfg)), device)
     te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
     (out / "run.json").write_text(json.dumps({"config": cfg, "metrics": ck["metrics"], "best_step": ck["step"]}, indent=2))
     print(f"DONE in {time.time() - t0:.0f}s -> {out}", flush=True)
