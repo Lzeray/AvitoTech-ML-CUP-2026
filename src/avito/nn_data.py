@@ -38,18 +38,25 @@ class Part:
         for k in HIST:
             self.h[k], off = flat_list(df[k])
             self.h_off = off if self.h_off is None else self.h_off
-        # extra candidate features from a sidecar file with one row per feed in the same order (avito.diffusion)
+        # extra candidate features from sidecar files with one row per feed in the same order (avito.diffusion,
+        # avito.diffusion2): a name "dir:col" reads WORK/<dir>/<split>/<part>.parquet, a plain "col" the dir "diffusion"
         self.extra = tuple(extra)
         if self.extra:
             path = Path(path)
-            side = WORK_DIR / "diffusion" / path.parent.parent.name / (path.name.split(".")[0] + ".parquet")
-            sc = pl.read_parquet(side, columns=["feed_id", *self.extra])
-            if not np.array_equal(sc["feed_id"].to_numpy(), self.feed_id):
-                raise ValueError(f"{side}: feeds do not match {path.name}")
+            by_dir: dict[str, list[str]] = {}
             for k in self.extra:
-                self.c[k], off = flat_list(sc[k])
-                if not np.array_equal(off, self.c_off):
-                    raise ValueError(f"{side}: {k} is not aligned with the candidates")
+                dname, col = k.split(":", 1) if ":" in k else ("diffusion", k)
+                by_dir.setdefault(dname, []).append(col)
+            for dname, cols in by_dir.items():
+                side = WORK_DIR / dname / path.parent.parent.name / (path.name.split(".")[0] + ".parquet")
+                sc = pl.read_parquet(side, columns=["feed_id", *cols])
+                if not np.array_equal(sc["feed_id"].to_numpy(), self.feed_id):
+                    raise ValueError(f"{side}: feeds do not match {path.name}")
+                for col in cols:
+                    key = col if dname == "diffusion" else f"{dname}:{col}"
+                    self.c[key], off = flat_list(sc[col])
+                    if not np.array_equal(off, self.c_off):
+                        raise ValueError(f"{side}: {col} is not aligned with the candidates")
 
 
 # A session that reached this position usually ends on an interaction: the last shown candidate has CTR ~0.24 against
