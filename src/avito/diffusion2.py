@@ -70,12 +70,33 @@ _E: dict = {}
 
 
 def load_edges(sources: list[str]) -> dict:
+    """All edges as preallocated numpy arrays, filled bucket by bucket (no second full copy in polars), and the
+    earliest first_ts of every item (dense over item_id)."""
     key = tuple(sources)
     if key not in _E:
-        e = pl.read_parquet(edge_dir(sources) / "b*.parquet")
-        first = e.group_by("item").agg(pl.col("first_ts").min())
-        _E[key] = dict(U=e["user_id"].to_numpy(), I=e["item"].to_numpy(), T=e["first_ts"].to_numpy(),
-                       G=e["first_tg"].to_numpy(), item=first["item"].to_numpy(), item_first=first["first_ts"].to_numpy())
+        files = [edge_dir(sources) / f"b{k}.parquet" for k in range(BUCKETS)]
+        n = sum(pl.scan_parquet(f).select(pl.len()).collect().item() for f in files)
+        U, I = np.empty(n, np.int32), np.empty(n, np.int32)
+        T, G = np.empty(n, np.int32), np.empty(n, np.int32)
+        item_first = None
+        r = 0
+        for f in files:
+            e = pl.read_parquet(f)
+            m = e.height
+            U[r:r + m], I[r:r + m] = e["user_id"].to_numpy(), e["item"].to_numpy()
+            T[r:r + m], G[r:r + m] = e["first_ts"].to_numpy(), e["first_tg"].to_numpy()
+            fm = e.group_by("item").agg(pl.col("first_ts").min())
+            it, ts = fm["item"].to_numpy(), fm["first_ts"].to_numpy()
+            if item_first is None or it.max() >= len(item_first):
+                grown = np.full(int(it.max()) + 1 if item_first is None else max(len(item_first), int(it.max()) + 1), NEVER, np.int32)
+                if item_first is not None:
+                    grown[:len(item_first)] = item_first
+                item_first = grown
+            item_first[it] = np.minimum(item_first[it], ts)  # items are unique within a bucket's aggregate
+            r += m
+            del e, fm
+        seen = np.flatnonzero(item_first < NEVER)
+        _E[key] = dict(U=U, I=I, T=T, G=G, item=seen.astype(np.int32), item_first=item_first[seen])
     return _E[key]
 
 
@@ -108,15 +129,20 @@ def graph(sources: list[str], cutoff: int, universe: np.ndarray):
 
 
 def load_split(split: str) -> dict:
+    """Flat arrays of the split, part by part (only numpy pieces are kept, then joined once)."""
     files = part_files(split)
-    dfs = [pl.read_parquet(f, columns=["feed_id", "timestamp", "item_id", "history__item_id", "history__event_source"])
-           for f in files]
-    c_flat, c_off = flat_list(pl.concat([d["item_id"] for d in dfs]))
-    h_flat, h_off = flat_list(pl.concat([d["history__item_id"] for d in dfs]))
-    s_flat, _ = flat_list(pl.concat([d["history__event_source"] for d in dfs]))
-    return dict(files=files, n=[d.height for d in dfs], feed_id=np.concatenate([d["feed_id"].to_numpy() for d in dfs]),
-                ts=np.concatenate([d["timestamp"].to_numpy() for d in dfs]), c_flat=c_flat, c_off=c_off,
-                h_flat=h_flat, h_off=h_off, tg=np.isin(s_flat, TARGET_SRC))
+    fid, ts, n, cs, hs, ss, cl, hl = [], [], [], [], [], [], [], []
+    for f in files:
+        d = pl.read_parquet(f, columns=["feed_id", "timestamp", "item_id", "history__item_id", "history__event_source"])
+        fid.append(d["feed_id"].to_numpy()); ts.append(d["timestamp"].to_numpy()); n.append(d.height)
+        c, co = flat_list(d["item_id"]); h, ho = flat_list(d["history__item_id"]); e, _ = flat_list(d["history__event_source"])
+        cs.append(c.astype(np.int32)); hs.append(h.astype(np.int32)); ss.append(np.isin(e, TARGET_SRC))
+        cl.append(np.diff(co)); hl.append(np.diff(ho))
+        del d
+    c_off = np.concatenate([[0], np.cumsum(np.concatenate(cl))]).astype(np.int64)
+    h_off = np.concatenate([[0], np.cumsum(np.concatenate(hl))]).astype(np.int64)
+    return dict(files=files, n=n, feed_id=np.concatenate(fid), ts=np.concatenate(ts), c_flat=np.concatenate(cs),
+                c_off=c_off, h_flat=np.concatenate(hs), h_off=h_off, tg=np.concatenate(ss))
 
 
 def run_group(S: dict, sources: list[str], cutoff: int, feeds: np.ndarray, out: dict, batch: int = 64) -> None:
