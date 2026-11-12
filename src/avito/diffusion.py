@@ -189,8 +189,8 @@ def run_group(S: dict, sources: list[str], cutoff: int, feeds: np.ndarray, out: 
             out[k][S["c_off"][j]:S["c_off"][j + 1]] = x
 
 
-def write(split: str, S: dict, out: dict[str, np.ndarray]) -> None:
-    d = WORK_DIR / "diffusion" / split
+def write(split: str, S: dict, out: dict[str, np.ndarray], name: str = "diffusion") -> None:
+    d = WORK_DIR / name / split
     d.mkdir(parents=True, exist_ok=True)
     start = 0
     for f, n in zip(S["files"], S["n"]):
@@ -203,29 +203,37 @@ def write(split: str, S: dict, out: dict[str, np.ndarray]) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="val")
+    ap.add_argument("--fresh", action="store_true",
+                    help="val/test: the split's own histories join the graph, each day sees the edges first seen before "
+                         "the start of the day (earlier days of the split included); output under diffusion_fresh")
     a = ap.parse_args()
     t0 = time.time()
     sources = {"val": ["train"], "test": ["train", "val"], "train": ["train"]}[a.split]
+    if a.fresh:
+        if a.split == "train":
+            raise SystemExit("--fresh is for val/test")
+        sources = sources + [a.split]
+    name = "diffusion_fresh" if a.fresh else "diffusion"
     build_edges(sources)
     print(f"edges ready, {time.time() - t0:.0f}s", flush=True)
     S = load_split(a.split)
     nc = len(S["c_flat"])
     out = {k: np.zeros(nc, np.float32) for k in FEATS}
     print(f"{a.split}: {len(S['feed_id'])} feeds, {nc} candidates, {time.time() - t0:.0f}s", flush=True)
-    if a.split == "train":
+    if a.split == "train" or a.fresh:
         day = (S["ts"] + MSK) // DAY
         for dd in np.unique(day):
             feeds = np.flatnonzero(day == dd)
-            cutoff = int(dd * DAY - MSK - GAP_DAYS * DAY)
+            cutoff = int(dd * DAY - MSK - (0 if a.fresh else GAP_DAYS) * DAY)
             print(f"day {np.datetime64(int(dd), 'D')}: {len(feeds)} feeds, edges before {np.datetime64(cutoff, 's')} UTC", flush=True)
             run_group(S, sources, cutoff, feeds, out)
     else:
         run_group(S, sources, 2**31 - 1, np.arange(len(S["feed_id"])), out)
-    write(a.split, S, out)
+    write(a.split, S, out, name)
     print(f"sidecars written, {time.time() - t0:.0f}s", flush=True)
     if a.split in ("val", "test"):
         flat = pl.DataFrame({"feed_id": np.repeat(S["feed_id"], np.diff(S["c_off"])), "item_id": S["c_flat"], **out})
-        flat.write_parquet(WORK_DIR / "covis" / f"{a.split}_diffusion.parquet")
+        flat.write_parquet(WORK_DIR / "covis" / f"{a.split}_{name}.parquet")
         print("non-zero share:", {k: round(float((flat[k] > 0).mean()), 3) for k in FEATS}, flush=True)
         if a.split == "val":
             tgt = pl.concat([pl.read_parquet(f, columns=["feed_id", "item_id", "target"]).explode("item_id", "target")

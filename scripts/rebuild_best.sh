@@ -4,6 +4,8 @@
 #   source env.sh; scripts/rebuild_best.sh download   # official archive -> $AVITO_DATA (about 30 min)
 #   source env.sh; scripts/rebuild_best.sh lane1      # GPU lane 1: d64 b64 seeds 42-46, d128 seed 48
 #   source env.sh; scripts/rebuild_best.sh lane2      # features, GPU lane 2: d128 seeds 42-47; then covis and cb_v1
+#   source env.sh; scripts/rebuild_best.sh diffusion  # after lane2: diffusion features (val, train by day, test),
+#                                                     # cb_v1_df, merged covis+diffusion file, diffusion NN seeds
 # The lanes wait for the data. covis and CatBoost need up to 26 GB of RAM, so lane2 runs them after lane1 is done.
 # Finished runs (pred_test.parquet of the fine-tuned run exists) are skipped, so a lane can be restarted.
 # Progress goes to rebuild.log in the repo root, one line per finished step.
@@ -74,5 +76,19 @@ case "${1:-}" in
     done_run cb_v1 || big "$PY" -m avito.train_gbdt --name cb_v1 --train-parts 48 > cb_v1.log 2>&1
     log "cb_v1 done; lane2 finished"
     ;;
-  *) echo "usage: $0 download|lane1|lane2" >&2; exit 2 ;;
+  diffusion)
+    wait_data
+    until [ -f "$ROOT/lane1.done" ] && done_run cb_v1; do sleep 120; done  # needs the RAM of the other lanes
+    for s in val train test; do
+      [ -f "$WORK/diffusion/$s.ok" ] && continue
+      POLARS_MAX_THREADS=8 systemd-run --scope -q -p MemoryMax=24G -p MemorySwapMax=0 "$PY" -u -m avito.diffusion --split "$s" > "diffusion_$s.log" 2>&1
+      touch "$WORK/diffusion/$s.ok"; log "diffusion $s done"
+    done
+    "$PY" scripts/merge_covis_diffusion.py > merge_covis_diffusion.log 2>&1
+    done_run cb_v1_df || big "$PY" -m avito.train_gbdt --name cb_v1_df --train-parts 48 --extra > cb_v1_df.log 2>&1
+    for s in 42 43 44 45 46 47; do soft nn_s51_d128_diff "$s"; done
+    for s in 42 43 44 45; do soft nn_s52_d64_diff "$s"; done
+    log "diffusion lane finished"
+    ;;
+  *) echo "usage: $0 download|lane1|lane2|diffusion" >&2; exit 2 ;;
 esac
