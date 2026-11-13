@@ -187,12 +187,14 @@ class HistBlock(nn.Module):
 
 
 class HistGRU(nn.Module):
-    """Bidirectional GRU over [user token, history events] (newest first), as a recurrent alternative to the attention
-    block: residual GRU, then a residual FFN. Padding (a suffix) is packed away; masked events are zeroed first."""
+    """Bidirectional GRU (kind="gru") or LSTM (kind="lstm") over [user token, history events] (newest first), as a
+    recurrent alternative to the attention block: residual RNN, then a residual FFN. Padding (a suffix) is packed away;
+    masked events are zeroed first. The RNN is the attribute `gru` for both kinds (checkpoint keys of the GRU models)."""
 
-    def __init__(self, d: int, dropout: float):
+    def __init__(self, d: int, dropout: float, kind: str = "gru"):
         super().__init__()
-        self.n1, self.gru, self.drop = nn.LayerNorm(d), nn.GRU(d, d // 2, batch_first=True, bidirectional=True), nn.Dropout(dropout)
+        rnn = {"gru": nn.GRU, "lstm": nn.LSTM}[kind]
+        self.n1, self.gru, self.drop = nn.LayerNorm(d), rnn(d, d // 2, batch_first=True, bidirectional=True), nn.Dropout(dropout)
         self.n2, self.f = nn.LayerNorm(d), FFN(d, dropout)
 
     def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
@@ -331,9 +333,10 @@ class Ranker(nn.Module):
         # ft_feats: sidecar features that exist for val and test only (no causal train version), added at fine-tune
         # time through their own zero-initialised projection, so the checkpoint starts unchanged (screening of signals
         # as network inputs without computing them for train)
-        # hist_gru: a bidirectional GRU encodes the history before the attention blocks (hist_layers may be 0); created
-        # last, so that the other parameters start as in configs without it
-        self.h_gru = HistGRU(d, dr) if cfg.get("hist_gru") else None
+        # hist_gru / hist_lstm: a bidirectional GRU / LSTM encodes the history before the attention blocks (hist_layers
+        # may be 0); created last, so that the other parameters start as in configs without it
+        rnn = "lstm" if cfg.get("hist_lstm") else "gru" if cfg.get("hist_gru") else None
+        self.h_gru = HistGRU(d, dr, rnn) if rnn else None
         self.ft_feats = list(cfg.get("ft_feats") or [])
         self.ft_num = None
         if self.ft_feats:

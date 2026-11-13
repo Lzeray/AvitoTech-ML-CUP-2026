@@ -529,10 +529,12 @@ def test_ft_feats_follow_extra_feats_and_start_from_the_checkpoint():
         assert not torch.allclose(model(d2), model(d))
 
 
-def test_hist_gru_ignores_padding_and_runs_without_attention_blocks():
+@pytest.mark.parametrize("kind", ["hist_gru", "hist_lstm"])
+def test_hist_gru_ignores_padding_and_runs_without_attention_blocks(kind):
     torch.manual_seed(0)
-    cfg = dict(CFG, hist_gru=True, hist_layers=0)
+    cfg = dict(CFG, hist_layers=0, **{kind: True})
     model = Ranker(cfg).eval()
+    assert isinstance(model.h_gru.gru, torch.nn.LSTM if kind == "hist_lstm" else torch.nn.GRU)
     assert model.h_gru is not None and len(model.h_blocks) == 0
     d = batch()
     with torch.no_grad():
