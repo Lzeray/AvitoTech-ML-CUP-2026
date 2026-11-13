@@ -25,11 +25,41 @@ import polars as pl
 import scipy.sparse as sp
 
 from avito.data import WORK_DIR, part_files
-from avito.diffusion import graph, load_split
+from avito.diffusion import BUCKETS, edge_dir, load_split
 from avito.metric import ndcg
 
 VARS = {"dv_b2": (0.0, 2.0, 0.0), "dv_b05": (0.0, 0.5, 0.0), "dv_e05": (0.0, 1.0, 0.5), "dv_hs": (1.0, 1.0, 0.0),
         "dv_hy_b2": (0.5, 2.0, 0.0)}
+
+
+def lean_graph(sources: list[str], universe: np.ndarray):
+    """avito.diffusion.graph without a cutoff, read bucket by bucket: only the edges of universe items are kept, so the
+    full edge list (~4 GB for train) is never in memory at once. deg(u) still counts all items of u."""
+    lut = np.full(1 << 27, -1, np.int32)  # above every item_id (max 111.3M)
+    lut[universe] = np.arange(len(universe), dtype=np.int32)
+    deg_full = np.zeros(0, np.int64)
+    us, its = [], []
+    for k in range(BUCKETS):
+        e = pl.read_parquet(edge_dir(sources) / f"b{k}.parquet", columns=["user_id", "item"])
+        u = e["user_id"].to_numpy()
+        b = np.bincount(u)
+        if len(b) > len(deg_full):
+            deg_full = np.concatenate([deg_full, np.zeros(len(b) - len(deg_full), np.int64)])
+        deg_full[:len(b)] += b
+        idx = lut[e["item"].to_numpy()]
+        ok = idx >= 0
+        us.append(u[ok])
+        its.append(idx[ok])
+        del e, u, idx, ok
+    del lut
+    users = np.flatnonzero(deg_full)
+    uidx = np.full(len(deg_full), -1, np.int64)
+    uidx[users] = np.arange(len(users))
+    u, it = uidx[np.concatenate(us)], np.concatenate(its)
+    del us, its
+    XT = sp.csr_matrix((np.ones(len(u), np.float32), (it, u)), shape=(len(universe), len(users)))
+    deg_i = np.asarray(XT.sum(1)).ravel()
+    return XT, deg_i, (1.0 / np.maximum(deg_full[users], 1)).astype(np.float32), len(users)
 
 
 def scores(XT, deg_i, inv_du, hists, cands) -> dict[str, np.ndarray]:
@@ -59,7 +89,7 @@ def main() -> None:
     sources = {"val": ["train"], "test": ["train", "val"]}[a.split]
     S = load_split(a.split)
     universe = np.unique(np.concatenate([S["c_flat"], S["h_flat"]]))
-    XT, deg_i, inv_du, nu = graph(sources, 2**31 - 1, universe)
+    XT, deg_i, inv_du, nu = lean_graph(sources, universe)
     inv_du = inv_du.astype(np.float64)
     print(f"graph: {nu} users, {XT.nnz} edges, universe {len(universe)}, {time.time() - t0:.0f}s", flush=True)
     nc = len(S["c_flat"])
