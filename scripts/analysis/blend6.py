@@ -28,3 +28,17 @@ rep("mean s54 x3", m(LS))
 rep("mean GRU x3", m(GRU))
 for w in (0.3, 0.4, 0.5, 0.6, 0.7):
     rep(f"{1-w:.1f} s54 x3 + {w:.1f} GRU x3", (1 - w) * m(LS) + w * m(GRU))
+print("--- with the hybrid GRU + attention (s56) and d64 s45")
+from pathlib import Path
+EXTRA = [r for r in ("nn_s56_d128_gru_attn_s42_ft2e5", "nn_s52_d64_diff_s45_ft2e5") if Path(R + r + "/oof_val.parquet").exists()]
+for r in EXTRA:
+    d2 = d.join(pl.read_parquet(R + r + "/oof_val.parquet").select(*K, pl.col("score").alias(r)), on=K, validate="1:1").sort("feed_id", maintain_order=True)
+    Z[r] = d2.select(((pl.col(r) - pl.col(r).mean().over("feed_id")) / (pl.col(r).std().over("feed_id") + 1e-9)).fill_nan(0)).to_series().to_numpy().astype(float)
+six = m(pool)
+s6 = pf(six); print(f"mean of six (public 0.38492) {s6.mean():.5f}")
+for r in EXTRA:
+    print(r, "single", round(float(pf(Z[r]).mean()), 5), "corr with mean of six", round(float(np.corrcoef(Z[r], six)[0, 1]), 4),
+          "with GRU s42", round(float(np.corrcoef(Z[r], Z[GRU[0]])[0, 1]), 4))
+    for w in (1 / 7, 0.25):
+        p = pf((1 - w) * six + w * Z[r]); e = p - s6; b = e[np.random.default_rng(0).integers(0, len(e), (1000, len(e)))].mean(1)
+        print(f"  {1-w:.2f} six + {w:.2f} {r[:24]} {p.mean():.5f} vs six {e.mean():+.5f} [{np.quantile(b,.025):+.5f},{np.quantile(b,.975):+.5f}]")
