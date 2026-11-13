@@ -186,6 +186,25 @@ class HistBlock(nn.Module):
         return h + self.f(self.n2(h))
 
 
+class HistGRU(nn.Module):
+    """Bidirectional GRU over [user token, history events] (newest first), as a recurrent alternative to the attention
+    block: residual GRU, then a residual FFN. Padding (a suffix) is packed away; masked events are zeroed first."""
+
+    def __init__(self, d: int, dropout: float):
+        super().__init__()
+        self.n1, self.gru, self.drop = nn.LayerNorm(d), nn.GRU(d, d // 2, batch_first=True, bidirectional=True), nn.Dropout(dropout)
+        self.n2, self.f = nn.LayerNorm(d), FFN(d, dropout)
+
+    def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        lens = m.sum(1).clamp(min=1).cpu()
+        with torch.autocast(h.device.type, enabled=False):
+            y = self.n1(h.float()) * m[..., None]
+            o, _ = self.gru(nn.utils.rnn.pack_padded_sequence(y, lens, batch_first=True, enforce_sorted=False))
+            o, _ = nn.utils.rnn.pad_packed_sequence(o, batch_first=True, total_length=h.shape[1])
+        h = h + self.drop(o).to(h.dtype)
+        return h + self.f(self.n2(h))
+
+
 class CandBlock(nn.Module):
     def __init__(self, d: int, heads: int, dropout: float, cross_pw: bool = False):
         super().__init__()
@@ -312,6 +331,9 @@ class Ranker(nn.Module):
         # ft_feats: sidecar features that exist for val and test only (no causal train version), added at fine-tune
         # time through their own zero-initialised projection, so the checkpoint starts unchanged (screening of signals
         # as network inputs without computing them for train)
+        # hist_gru: a bidirectional GRU encodes the history before the attention blocks (hist_layers may be 0); created
+        # last, so that the other parameters start as in configs without it
+        self.h_gru = HistGRU(d, dr) if cfg.get("hist_gru") else None
         self.ft_feats = list(cfg.get("ft_feats") or [])
         self.ft_num = None
         if self.ft_feats:
@@ -384,6 +406,8 @@ class Ranker(nn.Module):
             c0, u = c0 + te, u + te
         h = torch.cat([u, h], dim=1)
         h_m = torch.cat([torch.ones_like(h_m[:, :1]), h_m], dim=1)
+        if self.h_gru is not None:
+            h = self.h_gru(h, h_m)
         for blk in self.h_blocks:
             h = blk(h, h_m)
         c = c0

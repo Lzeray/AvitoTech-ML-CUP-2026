@@ -527,3 +527,20 @@ def test_ft_feats_follow_extra_feats_and_start_from_the_checkpoint():
         d2 = dict(d, x_extra=d["x_extra"].clone())
         d2["x_extra"][..., 0] = 0  # the first column feeds x_num, not ft_num
         assert not torch.allclose(model(d2), model(d))
+
+
+def test_hist_gru_ignores_padding_and_runs_without_attention_blocks():
+    torch.manual_seed(0)
+    cfg = dict(CFG, hist_gru=True, hist_layers=0)
+    model = Ranker(cfg).eval()
+    assert model.h_gru is not None and len(model.h_blocks) == 0
+    d = batch()
+    with torch.no_grad():
+        s = model(d)
+        d2 = dict(d, h_emb=d["h_emb"].clone())
+        pad = ~d["h_mask"]
+        d2["h_emb"][pad] = 7  # garbage under the padding
+        assert torch.allclose(model(d2), s, atol=1e-5)
+        d3 = dict(d, h_mask=torch.zeros_like(d["h_mask"]))  # no history at all: the user token alone
+        assert torch.isfinite(model(d3)).all()
+    s.sum().backward() if s.requires_grad else None
