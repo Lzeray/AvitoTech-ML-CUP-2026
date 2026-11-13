@@ -4,7 +4,7 @@
 cd /root/avito; source env.sh
 R=/mnt/data/avito-mlcup/runs
 until grep -q ALL_DONE q_seeds.status; do sleep 30; done
-while pgrep -f "[a]vito\.(train_nn|finetune_nn) --run nn_s54|[a]vito\.train_nn --name nn_s54" >/dev/null; do sleep 30; done
+while pgrep -f "[a]vito\.finetune_nn --run nn_s54_d128_diff_ls_s43 |[a]vito\.train_nn --name nn_s54_d128_diff_ls_s43 " >/dev/null; do sleep 30; done
 rm -f $R/nn_s54_d128_diff_ls_s44_ft2e5/pred_test.parquet; rmdir $R/nn_s54_d128_diff_ls_s44_ft2e5 2>/dev/null
 train_ft() {  # name config seed [--resume]
   local n=$1 cfg=$2 seed=$3; shift 3
