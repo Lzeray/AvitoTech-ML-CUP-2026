@@ -1,7 +1,7 @@
 """Flat (feed_id, item_id, features...) parquet -> per-part sidecars that avito.nn_data.Part reads ("dir:col").
 
 Sidecars hold one row per feed in the order of the impressions part, with list columns aligned to its candidates.
-Missing pairs become 0; values are shifted so that the minimum is 0 (the network input is log1p(x / scale)).
+Missing pairs and NaN become 0; values are shifted so that the minimum is 0 (the network input is log1p(x / scale)).
 
     python -m avito.sidecars --split val --flat covis/val_all_w5_df.parquet --out covis_sc --cols cv_log pos_log
 
@@ -33,7 +33,7 @@ def write(split: str, flat: pl.DataFrame, out: str, cols: list[str], shift: dict
         j = e.join(flat, on=KEYS, how="left", validate="m:1").sort("k")
         n_miss += j[cols[0]].null_count()
         n_all += j.height
-        j = j.with_columns([(pl.col(c) - shift[c]).fill_null(0).clip(lower_bound=0).cast(pl.Float32) for c in cols])
+        j = j.with_columns([(pl.col(c) - shift[c]).fill_nan(None).fill_null(0).clip(lower_bound=0).cast(pl.Float32) for c in cols])
         g = j.group_by("r", maintain_order=True).agg(pl.col("feed_id").first(), *[pl.col(c) for c in cols]).sort("r")
         assert g.height == p.height and (g["feed_id"] == p["feed_id"]).all()
         g.drop("r").write_parquet(d_out / (f.name.split(".")[0] + ".parquet"))
