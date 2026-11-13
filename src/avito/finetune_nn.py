@@ -53,7 +53,12 @@ def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.nd
     if model.id_emb is not None:  # val items recur across user folds: a trainable id table could carry labels between them
         model.id_emb.requires_grad_(False)
     params = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=cfg["weight_decay"], fused=True)
+    # the fine-tune-only inputs start from zero, the plain fine-tune lr would barely move them
+    new = {id(p) for p in model.ft_num.parameters()} if model.ft_num is not None else set()
+    groups = [{"params": [p for p in params if id(p) not in new], "base_lr": a.lr}]
+    if new:
+        groups.append({"params": [p for p in params if id(p) in new], "base_lr": a.ft_lr})
+    opt = torch.optim.AdamW(groups, lr=a.lr, weight_decay=cfg["weight_decay"], fused=True)
     step = 0
     for _ in range(a.epochs):
         chunks = []
@@ -68,7 +73,7 @@ def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.nd
             order += [-1] * n_tr
         for j in order:
             for g in opt.param_groups:
-                g["lr"] = a.lr * min(1.0, (step + 1) / a.warmup)
+                g["lr"] = g["base_lr"] * min(1.0, (step + 1) / a.warmup)
             if j < 0:
                 d = to_device(next(tr), device)
                 with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -120,6 +125,7 @@ def main() -> None:
     ap.add_argument("--p-min", type=float, default=0.8, help="with --train-feeds: keep feeds with p_random >= this")
     ap.add_argument("--refit-only", action="store_true", help="skip CV: refit on all of val for --epochs and predict test")
     ap.add_argument("--set", nargs="*", default=[], help="override model cfg keys, e.g. pos_infer=10 head_fp32=true")
+    ap.add_argument("--ft-lr", type=float, default=1e-3, help="lr of the fine-tune-only inputs (cfg ft_feats)")
     a = ap.parse_args()
 
     torch.set_num_threads(4)
@@ -136,6 +142,11 @@ def main() -> None:
     if a.scratch:
         torch.manual_seed(a.seed)
         state = Ranker(cfg).to(device).state_dict()
+    if cfg.get("ft_feats"):  # their zero-initialised projection is not in the checkpoint
+        fresh = Ranker(cfg).to(device).state_dict()
+        added = set(fresh) - set(state)
+        assert all(k.startswith("ft_num.") for k in added), added
+        state = {**fresh, **state}
 
     t0 = time.time()
     va = eval_batches("val", cfg["max_hist"], extra=extra_of(cfg))

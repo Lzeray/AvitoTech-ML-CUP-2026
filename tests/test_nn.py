@@ -505,3 +505,25 @@ def test_extra_feats_zero_start_equivariant_and_used():
     x = extra_inputs(d["x_extra"], d["c_mask"], torch.tensor([1e-3, 1e-2]))
     assert x.shape == d["c_mask"].shape + (6,)
     assert torch.isfinite(x).all() and (x[~d["c_mask"]] == 0).all()
+
+
+def test_ft_feats_follow_extra_feats_and_start_from_the_checkpoint():
+    torch.manual_seed(0)
+    cfg0 = dict(CFG, extra_feats=["df_u_ps"], extra_scale=[1e-3])
+    base = Ranker(cfg0).eval()
+    torch.nn.init.normal_(base.x_num.proj.weight, std=0.5)  # the train-time extra input is in use
+    cfg = dict(cfg0, ft_feats=["knn:a", "knn:b"], ft_scale=[1.0, 1.0])
+    model = Ranker(cfg).eval()
+    fresh, state = model.state_dict(), base.state_dict()
+    assert set(fresh) - set(state) and all(k.startswith("ft_num.") for k in set(fresh) - set(state))
+    model.load_state_dict({**fresh, **state})
+    d = batch()
+    d["x_extra"] = torch.rand(d["c_mask"].shape + (3,)) * d["c_mask"][..., None]
+    with torch.no_grad():
+        ref = base(dict(d, x_extra=d["x_extra"][..., :1]))
+        assert torch.allclose(model(d), ref)  # the fine-tune inputs start at zero
+        torch.nn.init.normal_(model.ft_num.proj.weight, std=0.5)
+        assert not torch.allclose(model(d), ref)
+        d2 = dict(d, x_extra=d["x_extra"].clone())
+        d2["x_extra"][..., 0] = 0  # the first column feeds x_num, not ft_num
+        assert not torch.allclose(model(d2), model(d))

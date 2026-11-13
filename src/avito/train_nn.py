@@ -57,8 +57,9 @@ def predict(model: Ranker, batches: list[dict], device) -> pl.DataFrame:
 
 
 def extra_of(cfg: dict) -> tuple[str, ...]:
-    """Sidecar candidate features the model reads (cfg extra_feats, see avito.diffusion)."""
-    return tuple(cfg.get("extra_feats") or ())
+    """Sidecar candidate features the model reads (cfg extra_feats, see avito.diffusion), then the fine-tune-only ones
+    (cfg ft_feats, which exist for val and test only)."""
+    return tuple(cfg.get("extra_feats") or ()) + tuple(cfg.get("ft_feats") or ())
 
 
 def augment(d: dict, cfg: dict) -> None:

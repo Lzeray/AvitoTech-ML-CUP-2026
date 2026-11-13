@@ -309,6 +309,16 @@ class Ranker(nn.Module):
             self.x_num = PeriodicNumeric(3 * len(self.extra_feats), d)
             nn.init.zeros_(self.x_num.proj.weight)
             nn.init.zeros_(self.x_num.proj.bias)
+        # ft_feats: sidecar features that exist for val and test only (no causal train version), added at fine-tune
+        # time through their own zero-initialised projection, so the checkpoint starts unchanged (screening of signals
+        # as network inputs without computing them for train)
+        self.ft_feats = list(cfg.get("ft_feats") or [])
+        self.ft_num = None
+        if self.ft_feats:
+            self.register_buffer("ft_scale", torch.tensor(cfg["ft_scale"], dtype=torch.float32), persistent=False)
+            self.ft_num = PeriodicNumeric(3 * len(self.ft_feats), d)
+            nn.init.zeros_(self.ft_num.proj.weight)
+            nn.init.zeros_(self.ft_num.proj.bias)
 
     def id_rows(self, ids: torch.Tensor) -> torch.Tensor:
         """Vocabulary row of each id: 1 + index, 0 when the id is unknown (or dropped in training)."""
@@ -353,7 +363,9 @@ class Ranker(nn.Module):
             x = x * self.num_mask
         c0 = self.num(x) + self.c_emb(F.normalize(b["c_emb"].float(), dim=-1) * 8) + self.cat(b["c_cat"])
         if self.x_num is not None:
-            c0 = c0 + self.x_num(extra_inputs(b["x_extra"], b["c_mask"], self.extra_scale))
+            c0 = c0 + self.x_num(extra_inputs(b["x_extra"][..., :len(self.extra_feats)], b["c_mask"], self.extra_scale))
+        if self.ft_num is not None:
+            c0 = c0 + self.ft_num(extra_inputs(b["x_extra"][..., len(self.extra_feats):], b["c_mask"], self.ft_scale))
         n = self.hist_tokens
         h_m = b["h_mask"][:, :n]
         he = F.normalize(b["h_emb"][:, :n].float(), dim=-1) * 8
