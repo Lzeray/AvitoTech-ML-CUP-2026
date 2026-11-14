@@ -32,7 +32,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=0.03)
     ap.add_argument("--depth", type=int, default=6)
     ap.add_argument("--l2", type=float, default=10.0)
-    ap.add_argument("--loss", default="YetiRank")
+    ap.add_argument("--loss", default="YetiRank", help="e.g. YetiRank, QueryRMSE")
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args()

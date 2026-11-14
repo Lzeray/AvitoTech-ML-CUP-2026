@@ -1,0 +1,12 @@
+[Unit]
+Description=Pause GPU training jobs for 5 minutes every hour to cool down
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gpu-cool.sh 3300 300
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

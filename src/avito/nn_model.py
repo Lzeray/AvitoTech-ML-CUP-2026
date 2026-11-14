@@ -620,6 +620,29 @@ def prod_order_loss(s: torch.Tensor, pos: torch.Tensor, mask: torch.Tensor) -> t
     return -ll.mean()
 
 
+def corr_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+    """1 - mean Pearson correlation of scores with targets within each feed (mask selects valid candidates)."""
+    s = s.float()
+    t = y.float()
+    m = mask.float()
+    n = m.sum(1, keepdim=True).clamp(min=1)
+    sm = (s * m).sum(1, keepdim=True) / n
+    tm = (t * m).sum(1, keepdim=True) / n
+    sd = (s - sm) * m
+    td = (t - tm) * m
+    cov = (sd * td).sum(1)
+    vs = (sd * sd).sum(1).clamp(min=1e-9)
+    vt = (td * td).sum(1)
+    corr = cov / (vs.sqrt() * vt.clamp(min=1e-9).sqrt() + 1e-9)
+    valid = (vt > 1e-9) & (n.squeeze(1) > 1)
+    if weight is not None:
+        w = (weight * m).sum(1) * valid
+        return 1.0 - (corr * w).sum() / w.sum().clamp(min=1e-6)
+    if not valid.any():
+        return s.new_tensor(1.0)
+    return 1.0 - corr[valid].mean()
+
+
 def rank_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None, cfg: dict) -> torch.Tensor:
     name = cfg.get("loss", "listmle")
     if name == "listmle":
@@ -628,4 +651,6 @@ def rank_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torc
         return set_pl_loss(s, y, mask, weight, cfg.get("loss_norm", "idcg"), cfg.get("loss_orders", 8))
     if name == "lambda":
         return lambda_loss(s, y, mask, weight)
+    if name == "corr":
+        return corr_loss(s, y, mask, weight)
     raise ValueError(f"unknown loss {name}")

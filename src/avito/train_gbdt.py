@@ -97,7 +97,7 @@ def main() -> None:
     ap.add_argument("--iters", type=int, default=4000)
     ap.add_argument("--lr", type=float, default=0.08)
     ap.add_argument("--depth", type=int, default=8)
-    ap.add_argument("--loss", default="YetiRank")
+    ap.add_argument("--loss", default="YetiRank", help="e.g. YetiRank, QueryRMSE, PairLogit")
     ap.add_argument("--lean", action="store_true", help="numpy loading; category_id is used as a number")
     ap.add_argument("--extra", action="store_true", help="add the avito.diffusion features (sidecars must exist)")
     a = ap.parse_args()
