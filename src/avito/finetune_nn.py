@@ -75,19 +75,37 @@ def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.nd
             for g in opt.param_groups:
                 g["lr"] = g["base_lr"] * min(1.0, (step + 1) / a.warmup)
             if j < 0:
-                d = to_device(next(tr), device)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    s = model.train_logits(d)
-                mask, w = train_loss_inputs(d, cfg)
-                loss = rank_loss(s, d["y"], mask, w, cfg)
+                d, is_tr = to_device(next(tr), device), True
             else:
                 i, ids = chunks[j]
-                d = to_device(collate(parts[i], ids, mm, cfg["max_cands"], rng), device)
+                d, is_tr = to_device(collate(parts[i], ids, mm, cfg["max_cands"], rng), device), False
+
+            def batch_loss():
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    s = model(d)  # no PAL: val feeds are randomized, position carries no bias to explain away
-                loss = rank_loss(s, d["y"], d["c_mask"], None, cfg)
+                    s = model.train_logits(d) if is_tr else model(d)  # no PAL on val: randomized, no position bias
+                if is_tr:
+                    mask, w = train_loss_inputs(d, cfg)
+                    return rank_loss(s, d["y"], mask, w, cfg)
+                return rank_loss(s, d["y"], d["c_mask"], None, cfg)
+
             opt.zero_grad(set_to_none=True)
+            loss = batch_loss()
             loss.backward()
+            if a.sam > 0:
+                # SAM (Foret et al., ICLR 2021): the gradient is taken again at the worst point of a ball of radius
+                # a.sam around the weights, and that gradient updates the original weights (flat minima)
+                with torch.no_grad():
+                    gn = torch.norm(torch.stack([p.grad.norm() for p in params if p.grad is not None]))
+                    eps = [p.grad * (a.sam / (gn + 1e-12)) if p.grad is not None else None for p in params]
+                    for p, e in zip(params, eps):
+                        if e is not None:
+                            p.add_(e)
+                opt.zero_grad(set_to_none=True)
+                batch_loss().backward()
+                with torch.no_grad():
+                    for p, e in zip(params, eps):
+                        if e is not None:
+                            p.sub_(e)
             torch.nn.utils.clip_grad_norm_(params, cfg["grad_clip"])
             opt.step()
             with torch.no_grad():
@@ -126,6 +144,7 @@ def main() -> None:
     ap.add_argument("--refit-only", action="store_true", help="skip CV: refit on all of val for --epochs and predict test")
     ap.add_argument("--set", nargs="*", default=[], help="override model cfg keys, e.g. pos_infer=10 head_fp32=true")
     ap.add_argument("--ft-lr", type=float, default=1e-3, help="lr of the fine-tune-only inputs (cfg ft_feats)")
+    ap.add_argument("--sam", type=float, default=0.0, help="SAM radius rho (0 = plain AdamW steps)")
     a = ap.parse_args()
 
     torch.set_num_threads(4)

@@ -150,7 +150,19 @@ def main() -> None:
     groups = [{"params": decay_p, "weight_decay": cfg["weight_decay"]}, {"params": other_p, "weight_decay": 0.0}]
     if id_w is not None:
         groups.append({"params": [id_w], "weight_decay": 0.0, "name": "id"})
-    opt = torch.optim.AdamW(groups, lr=cfg["lr"], fused=True)
+    if cfg.get("optimizer") == "muon":
+        # Muon for the 2-D hidden weights (avito.optim), AdamW for the rest; muon_lr follows the same cosine schedule
+        from avito.optim import Combined, Muon, muon_split
+        mu, _ = muon_split(model, {id(id_w)} if id_w is not None else set())
+        mu_ids = {id(p) for p in mu}
+        for g in groups:
+            g["params"] = [p for p in g["params"] if id(p) not in mu_ids]
+        opt = Combined(Muon([{"params": mu, "lr_scale": cfg["muon_lr"] / cfg["lr"]}], lr=cfg["muon_lr"],
+                            weight_decay=cfg.get("muon_wd", 0.0)),
+                       torch.optim.AdamW([g for g in groups if g["params"]], lr=cfg["lr"], fused=True))
+        print(f"muon: {sum(p.numel() for p in mu)} parameters in {len(mu)} matrices", flush=True)
+    else:
+        opt = torch.optim.AdamW(groups, lr=cfg["lr"], fused=True)
     id_reset = int(cfg.get("id_reset_every", 0))
 
     step, best = 0, -1.0
@@ -201,7 +213,7 @@ def main() -> None:
             b = next(vs)
         for g in opt.param_groups:
             g["lr"] = (cfg["id_lr"] * min(1.0, (step + 1) / cfg["warmup_steps"]) if g.get("name") == "id" and cfg.get("id_lr")
-                       else lr_at(step))
+                       else lr_at(step) * g.get("lr_scale", 1.0))
         if id_reset and step and step % id_reset == 0:
             with torch.no_grad():
                 model.id_emb.weight.zero_()

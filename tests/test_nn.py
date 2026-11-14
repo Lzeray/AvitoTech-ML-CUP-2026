@@ -546,3 +546,61 @@ def test_hist_gru_ignores_padding_and_runs_without_attention_blocks(kind):
         d3 = dict(d, h_mask=torch.zeros_like(d["h_mask"]))  # no history at all: the user token alone
         assert torch.isfinite(model(d3)).all()
     s.sum().backward() if s.requires_grad else None
+
+
+def test_ssd_quadratic_form_matches_the_recurrence():
+    from avito.nn_model import SSD
+    torch.manual_seed(0)
+    b, L, d, heads, n = 2, 9, 8, 2, 3
+    m = SSD(d, heads, n).double()
+    x, Bm, Cm = torch.randn(b, L, d).double(), torch.randn(b, L, n).double(), torch.randn(b, L, n).double()
+    dt = torch.rand(b, L, heads).double() * 0.5
+    dt[1, 6:] = 0  # masked tail: no decay, no write
+    x[1, 6:] = 0
+    y = m.mix(x, Bm, Cm, dt)
+    A = -torch.exp(m.A_log)
+    P = d // heads
+    ref = torch.zeros_like(y)
+    for i in range(b):
+        state = torch.zeros(heads, P, n).double()
+        for t in range(L):
+            xt = x[i, t].view(heads, P)
+            state = torch.exp(dt[i, t] * A)[:, None, None] * state + (dt[i, t][:, None] * xt)[..., None] * Bm[i, t]
+            ref[i, t] = ((state * Cm[i, t]).sum(-1) + m.D[:, None] * xt).reshape(d)
+    assert torch.allclose(y, ref, atol=1e-9)
+
+
+def test_hist_ssd_ignores_padding():
+    torch.manual_seed(0)
+    cfg = dict(CFG, hist_ssd=True, hist_layers=0)
+    model = Ranker(cfg).eval()
+    assert model.h_ssd is not None
+    d = batch()
+    with torch.no_grad():
+        s = model(d)
+        d2 = dict(d, h_emb=d["h_emb"].clone())
+        d2["h_emb"][~d["h_mask"]] = 7
+        assert torch.allclose(model(d2), s, atol=1e-5)
+        assert torch.isfinite(model(dict(d, h_mask=torch.zeros_like(d["h_mask"])))).all()
+
+
+def test_muon_orthogonalises_and_combined_round_trips():
+    from avito.optim import Combined, Muon, muon_split, newton_schulz
+    torch.manual_seed(0)
+    g = torch.randn(64, 16)
+    sv = torch.linalg.svdvals(newton_schulz(g).float())
+    assert sv.min() > 0.5 and sv.max() < 1.3
+    model = Ranker(dict(CFG, hist_gru=True))
+    mu, rest = muon_split(model, set())
+    emb = {id(m.weight) for m in model.modules() if isinstance(m, torch.nn.Embedding)}
+    assert mu and all(p.ndim == 2 and id(p) not in emb for p in mu) and all(id(p) in emb or p.ndim != 2 or min(p.shape) < 8 for p in rest)
+    opt = Combined(Muon([{"params": mu, "lr_scale": 40.0}], lr=0.02), torch.optim.AdamW(rest, lr=5e-4))
+    out = model(batch()).sum()
+    out.backward()
+    w0 = mu[0].detach().clone()
+    opt.step()
+    assert not torch.equal(w0, mu[0])
+    sd = opt.state_dict()
+    opt2 = Combined(Muon([{"params": mu, "lr_scale": 40.0}], lr=0.02), torch.optim.AdamW(rest, lr=5e-4))
+    opt2.load_state_dict(sd)
+    assert len(opt2.param_groups) == len(opt.param_groups) and opt2.param_groups[0]["lr_scale"] == 40.0

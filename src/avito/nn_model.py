@@ -207,6 +207,65 @@ class HistGRU(nn.Module):
         return h + self.f(self.n2(h))
 
 
+class SSD(nn.Module):
+    """One direction of a selective state space layer in the Mamba-2 form (Dao & Gu 2024, "Transformers are SSMs"),
+    computed in its quadratic dual, which for a few hundred events is cheaper than a sequential scan:
+
+        h_t = exp(dt_t A) h_{t-1} + dt_t B_t x_t,   y_t = C_t . h_t + D x_t      (per head: scalar A < 0, state n)
+        y_t = sum_{s<=t} exp(sum_{r=s+1..t} dt_r A) (C_t . B_s) dt_s x_s + D x_t
+
+    with a causal depthwise convolution before and a SiLU gate after, as in Mamba. Masked steps get dt = 0 and x = 0:
+    they neither decay the state nor write to it."""
+
+    def __init__(self, d: int, heads: int = 4, state: int = 16, conv: int = 4):
+        super().__init__()
+        self.h, self.n = heads, state
+        self.inp = nn.Linear(d, 2 * d + 2 * state + heads)
+        self.conv = nn.Conv1d(d, d, conv, groups=d, padding=conv - 1)
+        self.A_log = nn.Parameter(torch.log(torch.linspace(1.0, 16.0, heads)))
+        self.dt_bias = nn.Parameter(torch.log(torch.expm1(torch.exp(torch.linspace(math.log(1e-3), math.log(1e-1), heads)))))
+        self.D = nn.Parameter(torch.ones(heads))
+        self.norm = nn.LayerNorm(d)
+        self.out = nn.Linear(d, d)
+
+    def mix(self, x: torch.Tensor, Bm: torch.Tensor, Cm: torch.Tensor, dt: torch.Tensor) -> torch.Tensor:
+        """The SSM itself: x [b,L,d], B/C [b,L,n], dt [b,L,heads] (0 at masked steps) -> y [b,L,d]."""
+        b, L, d = x.shape
+        cs = (dt * -torch.exp(self.A_log)).cumsum(1)
+        seg = cs[:, :, None, :] - cs[:, None, :, :]  # [b, t, s, heads]: sum of log decays over r = s+1..t
+        causal = torch.ones(L, L, dtype=torch.bool, device=x.device).tril()
+        decay = torch.exp(seg.masked_fill(~causal[None, :, :, None], float("-inf")))
+        G = torch.einsum("btn,bsn->bts", Cm, Bm)
+        xh = x.view(b, L, self.h, d // self.h) * dt[..., None]
+        y = torch.einsum("btsh,bshp->bthp", decay * G[..., None], xh) + self.D[:, None] * x.view(b, L, self.h, -1)
+        return y.reshape(b, L, d)
+
+    def forward(self, u: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        L, d = u.shape[1], u.shape[2]
+        mf = m.float()[..., None]
+        x, z, Bm, Cm, dt = self.inp(u).split([d, d, self.n, self.n, self.h], -1)
+        x = F.silu(self.conv((x * mf).transpose(1, 2))[..., :L].transpose(1, 2)) * mf
+        dt = F.softplus(dt + self.dt_bias) * mf
+        return self.out(self.norm(self.mix(x, Bm, Cm, dt)) * F.silu(z))
+
+
+class HistSSD(nn.Module):
+    """Bidirectional Mamba-2-style layer over [user token, history events] (newest first): a forward and a backward SSD
+    (the backward one on the flipped sequence, where the padding becomes a prefix that SSD skips), residual, then FFN."""
+
+    def __init__(self, d: int, dropout: float, heads: int = 4, state: int = 16):
+        super().__init__()
+        self.n1, self.fw, self.bw, self.drop = nn.LayerNorm(d), SSD(d, heads, state), SSD(d, heads, state), nn.Dropout(dropout)
+        self.n2, self.f = nn.LayerNorm(d), FFN(d, dropout)
+
+    def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(h.device.type, enabled=False):
+            u = self.n1(h.float()) * m[..., None]
+            y = self.fw(u, m) + self.bw(u.flip(1), m.flip(1)).flip(1)
+        h = h + self.drop(y).to(h.dtype)
+        return h + self.f(self.n2(h))
+
+
 class CandBlock(nn.Module):
     def __init__(self, d: int, heads: int, dropout: float, cross_pw: bool = False):
         super().__init__()
@@ -337,6 +396,8 @@ class Ranker(nn.Module):
         # may be 0); created last, so that the other parameters start as in configs without it
         rnn = "lstm" if cfg.get("hist_lstm") else "gru" if cfg.get("hist_gru") else None
         self.h_gru = HistGRU(d, dr, rnn) if rnn else None
+        # hist_ssd: a bidirectional Mamba-2-style state space layer encodes the history (alternative to the RNN)
+        self.h_ssd = HistSSD(d, dr, heads=cfg["heads"]) if cfg.get("hist_ssd") else None
         self.ft_feats = list(cfg.get("ft_feats") or [])
         self.ft_num = None
         if self.ft_feats:
@@ -411,6 +472,8 @@ class Ranker(nn.Module):
         h_m = torch.cat([torch.ones_like(h_m[:, :1]), h_m], dim=1)
         if self.h_gru is not None:
             h = self.h_gru(h, h_m)
+        if self.h_ssd is not None:
+            h = self.h_ssd(h, h_m)
         for blk in self.h_blocks:
             h = blk(h, h_m)
         c = c0
