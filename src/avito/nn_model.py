@@ -191,10 +191,11 @@ class HistGRU(nn.Module):
     recurrent alternative to the attention block: residual RNN, then a residual FFN. Padding (a suffix) is packed away;
     masked events are zeroed first. The RNN is the attribute `gru` for both kinds (checkpoint keys of the GRU models)."""
 
-    def __init__(self, d: int, dropout: float, kind: str = "gru"):
+    def __init__(self, d: int, dropout: float, kind: str = "gru", layers: int = 1):
         super().__init__()
         rnn = {"gru": nn.GRU, "lstm": nn.LSTM}[kind]
-        self.n1, self.gru, self.drop = nn.LayerNorm(d), rnn(d, d // 2, batch_first=True, bidirectional=True), nn.Dropout(dropout)
+        self.n1, self.gru, self.drop = nn.LayerNorm(d), rnn(d, d // 2, num_layers=layers,
+                                                           batch_first=True, bidirectional=True), nn.Dropout(dropout)
         self.n2, self.f = nn.LayerNorm(d), FFN(d, dropout)
 
     def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
@@ -395,7 +396,7 @@ class Ranker(nn.Module):
         # hist_gru / hist_lstm: a bidirectional GRU / LSTM encodes the history before the attention blocks (hist_layers
         # may be 0); created last, so that the other parameters start as in configs without it
         rnn = "lstm" if cfg.get("hist_lstm") else "gru" if cfg.get("hist_gru") else None
-        self.h_gru = HistGRU(d, dr, rnn) if rnn else None
+        self.h_gru = HistGRU(d, dr, rnn, int(cfg.get("hist_gru_layers", 1))) if rnn else None
         # hist_ssd: a bidirectional Mamba-2-style state space layer encodes the history (alternative to the RNN)
         self.h_ssd = HistSSD(d, dr, heads=cfg["heads"]) if cfg.get("hist_ssd") else None
         self.ft_feats = list(cfg.get("ft_feats") or [])
