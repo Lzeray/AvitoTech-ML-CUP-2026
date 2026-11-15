@@ -42,3 +42,8 @@ for r in EXTRA:
     for w in (1 / 7, 0.25, 0.4):
         p = pf((1 - w) * six + w * Z[r]); e = p - s6; b = e[np.random.default_rng(0).integers(0, len(e), (1000, len(e)))].mean(1)
         print(f"  {1-w:.2f} six + {w:.2f} {r[:24]} {p.mean():.5f} vs six {e.mean():+.5f} [{np.quantile(b,.025):+.5f},{np.quantile(b,.975):+.5f}]")
+print("--- equal means")
+H, Y = "nn_s57_d128_gru_h256_s42_ft2e5", "nn_s56_d128_gru_attn_s42_ft2e5"
+for name, xs in (("six + h256 (7)", pool + [H]), ("six + h256 + hybrid (8)", pool + [H, Y])):
+    p = pf(sum(Z[x] for x in xs) / len(xs)); e = p - s6; b = e[np.random.default_rng(0).integers(0, len(e), (1000, len(e)))].mean(1)
+    print(f"  {name:28s} {p.mean():.5f} A {p[half].mean():.5f} B {p[~half].mean():.5f} vs six {e.mean():+.5f} [{np.quantile(b,.025):+.5f},{np.quantile(b,.975):+.5f}]")
