@@ -60,66 +60,57 @@ def main() -> None:
 
     Xtr = tr.drop(["feed_id", "is_val"]).to_numpy().astype(np.float32)
     Xva = va.drop(["feed_id", "is_val"]).to_numpy().astype(np.float32)
-    # simple impute
     col_median = np.nanmedian(np.vstack([Xtr, Xva]), axis=0)
     inds_tr = np.where(np.isnan(Xtr))
     Xtr[inds_tr] = np.take(col_median, inds_tr[1])
     inds_va = np.where(np.isnan(Xva))
     Xva[inds_va] = np.take(col_median, inds_va[1])
 
-    X = np.vstack([Xtr, Xva])
-    y = np.concatenate([np.zeros(len(Xtr), dtype=int), np.ones(len(Xva), dtype=int)])
-    feat_names = [c for c in tr.columns if c not in ("feed_id", "is_val")]
-
     try:
         import lightgbm as lgb
-        from sklearn.model_selection import StratifiedKFold
         from sklearn.metrics import roc_auc_score
     except Exception as e:
         print("Missing deps (lightgbm/sklearn):", e)
         return
 
-    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    oof = np.zeros(len(X), dtype=np.float64)
-    for fold, (tr_idx, te_idx) in enumerate(skf.split(X, y), 1):
-        model = lgb.LGBMClassifier(
-            n_estimators=300,
-            learning_rate=0.05,
-            num_leaves=31,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            random_state=42,
-            verbosity=-1,
-        )
-        model.fit(X[tr_idx], y[tr_idx])
-        oof[te_idx] = model.predict_proba(X[te_idx])[:, 1]
-        print(f"fold {fold} done")
+    # Balanced training: all val + random downsample of train (same size)
+    rng = np.random.default_rng(42)
+    n_va = len(Xva)
+    idx_tr_sub = rng.choice(len(Xtr), size=min(len(Xtr), n_va * 5), replace=False)  # 1:5 to keep some train coverage signal? or 1:1
+    # use 1:1 for clearer p(val|x)
+    idx_tr_sub = rng.choice(len(Xtr), size=n_va, replace=False)
+    Xb = np.vstack([Xtr[idx_tr_sub], Xva])
+    yb = np.concatenate([np.zeros(len(idx_tr_sub), dtype=int), np.ones(n_va, dtype=int)])
 
-    auc = roc_auc_score(y, oof)
-    print(f"\nAdversarial AUC (train vs val): {auc:.4f}")
-    if auc < 0.55:
-        print("-> domains are similar (low shift). Weights likely not useful.")
-    elif auc < 0.7:
-        print("-> moderate shift.")
-    else:
-        print("-> strong shift; adversarial weights may help.")
+    model = lgb.LGBMClassifier(
+        n_estimators=400,
+        learning_rate=0.05,
+        num_leaves=31,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        random_state=42,
+        verbosity=-1,
+    )
+    model.fit(Xb, yb)
+    p_tr = model.predict_proba(Xtr)[:, 1]
+    p_va = model.predict_proba(Xva)[:, 1]
+    # rough AUC on balanced set proxy is noisy; report on full using this model
+    auc = roc_auc_score(np.concatenate([np.zeros(len(Xtr)), np.ones(len(Xva))]),
+                        np.concatenate([p_tr, p_va]))
+    print(f"\nAdversarial AUC (train vs val, model trained on balanced subsample): {auc:.4f}")
 
-    # weights for train: p(val|x) / p(train|x) clipped
-    p_val_tr = oof[: len(Xtr)]
-    w = p_val_tr / np.clip(1.0 - p_val_tr, 1e-3, 1.0)
-    w = np.clip(w, 0.2, 5.0)
+    # weights for train: odds p/(1-p), clipped
+    w = p_tr / np.clip(1.0 - p_tr, 1e-4, 1.0)
+    w = np.clip(w, 0.1, 10.0)
     w = w / (w.mean() + 1e-12)
-    out_tr = tr.select(["feed_id"]).with_columns(pl.Series("adv_weight", w.astype(np.float32)))
-    out_path = REPO / "data" / "cache" / "adversarial_train_weights.parquet"
+    out_tr = tr.select(["feed_id"]).with_columns(pl.Series("adv_weight_bal", w.astype(np.float32)))
+    out_path = REPO / "data" / "cache" / "adversarial_train_weights_balanced.parquet"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_tr.write_parquet(out_path)
-    print(f"Saved train weights to: {out_path} (mean={w.mean():.3f}, p5={np.percentile(w,5):.3f}, p95={np.percentile(w,95):.3f})")
-
-    # also save val-side probs for inspection
-    p_val_va = oof[len(Xtr) :]
-    out_va = va.select(["feed_id"]).with_columns(pl.Series("p_val", p_val_va.astype(np.float32)))
-    out_va.write_parquet(REPO / "data" / "cache" / "adversarial_val_pval.parquet")
-    print("Saved val p_val to data/cache/adversarial_val_pval.parquet")
+    print(f"Saved balanced train weights to: {out_path} (mean={w.mean():.3f}, p5={np.percentile(w,5):.3f}, p50={np.percentile(w,50):.3f}, p95={np.percentile(w,95):.3f})")
+    out_va = va.select(["feed_id"]).with_columns(pl.Series("p_val", p_va.astype(np.float32)))
+    out_va.write_parquet(REPO / "data" / "cache" / "adversarial_val_pval_balanced.parquet")
+    print("Saved val p_val (balanced model) to data/cache/adversarial_val_pval_balanced.parquet")
 
 
 if __name__ == "__main__":
