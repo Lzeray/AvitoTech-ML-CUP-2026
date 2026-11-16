@@ -588,6 +588,41 @@ def set_pl_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: to
     return _normalize_feeds(nll, pos.sum(1), norm)
 
 
+def softmax_mp_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None,
+                    norm: str | None = "idcg", temp: float = 1.0, null: bool = False) -> torch.Tensor:
+    """ListNet top-1 / multi-positive softmax cross-entropy (Bruch et al., ICTIR 2019): the positives share a uniform
+    target over the feed, so every positive is raised against all candidates at once instead of against an arbitrary
+    order of the other positives. Binary relevance + ~1.5 clicks per feed is exactly its regime, and unlike the full
+    ListMLE it never forces an order among the negatives.
+
+    temp scales the logits (softmax temperature), `null` adds a background logit 0 that takes the probability mass of
+    feeds without clicks, so those feeds still produce a gradient (they get none without it).
+    """
+    s = s.float() / temp
+    pos = (y > 0) & mask
+    if null:
+        z = torch.cat([s.masked_fill(~mask, -1e4), s.new_zeros(s.shape[0], 1)], 1)
+        logp = s - torch.logsumexp(z, 1, keepdim=True)
+        logp_null = -torch.logsumexp(z, 1)
+    else:
+        logp = s - torch.logsumexp(s.masked_fill(~mask, -1e4), 1, keepdim=True)
+        logp_null = None
+    if weight is not None:
+        w = weight * pos
+        nll = -(logp * w).sum(1)
+        n = w.sum(1)
+    else:
+        nll = -(logp * pos).sum(1)
+        n = pos.sum(1).to(s.dtype)
+    if logp_null is not None:
+        zero = n <= 0
+        nll = torch.where(zero, -logp_null, nll)
+        n = torch.where(zero, torch.ones_like(n), n)
+    if norm and weight is None:
+        return _normalize_feeds(nll, n.long(), norm)
+    return (nll / n.clamp(min=1e-6)).mean()
+
+
 def lambda_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
     """LambdaRank: logistic loss over positive x negative pairs, weighted by |delta NDCG| of swapping them.
 
@@ -652,6 +687,9 @@ def rank_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torc
         return set_pl_loss(s, y, mask, weight, cfg.get("loss_norm", "idcg"), cfg.get("loss_orders", 8))
     if name == "lambda":
         return lambda_loss(s, y, mask, weight)
+    if name == "softmax_mp":
+        return softmax_mp_loss(s, y, mask, weight, cfg.get("loss_norm", "idcg"), cfg.get("loss_temp", 1.0),
+                               cfg.get("loss_null", False))
     if name == "corr":
         return corr_loss(s, y, mask, weight)
     raise ValueError(f"unknown loss {name}")

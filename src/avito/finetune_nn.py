@@ -116,10 +116,26 @@ def train_epochs(state: dict, cfg: dict, parts: list[Part], mm, keep: list[np.nd
         yield ema
 
 
+def soup_state(base: dict, ft: dict, alpha: float) -> dict:
+    """WiSE-FT / model soup (Wortsman et al., ICML 2022): theta = alpha * fine-tuned + (1 - alpha) * train-stream
+    weights. The two checkpoints are the same architecture a few epochs apart, so the linear path between them is
+    meaningful; on a 3-day val fine-tune it acts as a shrinkage towards the pretrained model and damps the OOD damage."""
+    out = {}
+    for k, v in ft.items():
+        b = base.get(k)
+        if b is None or not v.is_floating_point():
+            out[k] = v
+        else:
+            out[k] = (alpha * v.float() + (1.0 - alpha) * b.float()).to(v.dtype)
+    return out
+
+
 def refit_and_predict(state: dict, cfg: dict, parts: list[Part], mm, a, device, out, tr=None) -> None:
     keep = [np.ones(p.n, dtype=bool) for p in parts]
     for ema in train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + a.folds, tr):
         pass
+    if a.soup and a.soup_test:
+        ema.load_state_dict(soup_state(state, ema.state_dict(), a.soup))
     torch.save({"cfg": cfg, "ema": ema.state_dict(), "epochs": a.epochs}, out / "refit.pt")  # the model behind pred_test
     te = predict(ema, eval_batches("test", cfg["max_hist"], extra=extra_of(cfg)), device)
     te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
@@ -145,6 +161,8 @@ def main() -> None:
     ap.add_argument("--set", nargs="*", default=[], help="override model cfg keys, e.g. pos_infer=10 head_fp32=true")
     ap.add_argument("--ft-lr", type=float, default=1e-3, help="lr of the fine-tune-only inputs (cfg ft_feats)")
     ap.add_argument("--sam", type=float, default=0.0, help="SAM radius rho (0 = plain AdamW steps)")
+    ap.add_argument("--soup", type=float, default=0.0, help="WiSE-FT weight of the fine-tuned model (0 = off, 0.5 = half soup)")
+    ap.add_argument("--soup-test", action="store_true", help="also use the soup weights for the refit / test prediction")
     a = ap.parse_args()
 
     torch.set_num_threads(4)
@@ -194,6 +212,8 @@ def main() -> None:
 
     log = open(out / "log.jsonl", "a")
     oof = np.zeros((a.epochs, df.height), dtype=np.float32)
+    oof_soup = np.zeros_like(oof) if a.soup else None
+    soup_model = Ranker(cfg).to(device) if a.soup else None
     for k in range(a.folds):
         keep = [f != k for f in part_folds]
         mask = row_fold == k
@@ -203,6 +223,11 @@ def main() -> None:
             oof[e, mask] = s[mask]
             rec = {"fold": k, "epoch": e + 1, "ndcg": ndcg(fid[mask], s[mask], tgt[mask]), "base": f_base,
                    "elapsed": time.time() - t0}
+            if soup_model is not None:
+                soup_model.load_state_dict(soup_state(state, ema.state_dict(), a.soup))
+                ss = predict(soup_model, va, device)["score"].to_numpy()
+                oof_soup[e, mask] = ss[mask]
+                rec["soup"] = ndcg(fid[mask], ss[mask], tgt[mask])
             print(json.dumps({x: round(v, 5) for x, v in rec.items()}), flush=True)
             log.write(json.dumps(rec) + "\n")
             log.flush()
@@ -211,13 +236,21 @@ def main() -> None:
     best = int(np.argmax(curve))
     print("OOF by epoch", [round(c, 5) for c in curve], f"(start {base_ndcg:.5f})", flush=True)
     df.select("feed_id", "item_id", "target").with_columns(score=pl.Series(oof[best])).write_parquet(out / "oof_val.parquet")
+    curve_soup = None
+    if oof_soup is not None:
+        curve_soup = [ndcg(fid, oof_soup[e], tgt) for e in range(a.epochs)]
+        bs = int(np.argmax(curve_soup))
+        print(f"soup alpha {a.soup} OOF by epoch", [round(c, 5) for c in curve_soup], f"best {curve_soup[bs]:.5f}", flush=True)
+        df.select("feed_id", "item_id", "target").with_columns(score=pl.Series(oof_soup[bs])).write_parquet(
+            out / "oof_val_soup.parquet")
 
     if a.predict_test:
         a.epochs = best + 1
         refit_and_predict(state, cfg, parts, mm, a, device, out, tr)
 
     (out / "run.json").write_text(json.dumps({"args": vars(a), "start": a.run, "start_ndcg": base_ndcg, "oof_by_epoch": curve,
-                                              "best_epoch": best + 1, "val_all": curve[best]}, indent=2))
+                                              "best_epoch": best + 1, "val_all": curve[best],
+                                              "oof_soup_by_epoch": curve_soup}, indent=2))
     print(f"DONE in {time.time() - t0:.0f}s best epoch {best + 1} OOF {curve[best]:.5f} (start {base_ndcg:.5f})", flush=True)
 
 
