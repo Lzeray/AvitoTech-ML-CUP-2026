@@ -20,10 +20,17 @@ Z_COLS = 46     # the first Z_COLS numeric columns (all but feed-level ones) als
 N_BASE = 49
 POS_EDGES = (1, 2, 4, 8, 16, 32, 64, 128)  # position buckets: 0, 1, 2-3, 4-7, ..., 64-127, 128+
 N_BUCKETS = len(POS_EDGES) + 1
+LEN_EDGES = (16, 32, 64, 128, 256)  # feed-length buckets: <16, 16-31, 32-63, 64-127, 128-255, 256+
+N_LEN = len(LEN_EDGES) + 1
 
 
 def bucketize(pos: torch.Tensor) -> torch.Tensor:
     return torch.bucketize(pos, torch.tensor(POS_EDGES, device=pos.device), right=True)
+
+
+def len_bucket(n_cands: torch.Tensor) -> torch.Tensor:
+    """Feed length bucket, from the number of valid candidates per feed."""
+    return torch.bucketize(n_cands - 1, torch.tensor(LEN_EDGES, device=n_cands.device), right=True)
 
 
 def _masked_max(s: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
@@ -328,6 +335,13 @@ class Ranker(nn.Module):
         self.pal_cat = nn.Embedding(N_CAT * N_BUCKETS, 1) if cfg.get("pal_cat") else None
         if self.pal_cat is not None:
             nn.init.zeros_(self.pal_cat.weight)
+        # pal_len: the bias depends on the feed length too (DPIN, Meituan SIGIR 2021: position bias is not a free scalar
+        # per slot, it interacts with the context). The learned b(pos) of the s42 base is non-monotone — it falls to
+        # -0.6 by slot 5 and comes back to -0.36 by slot 100, which is what a per-slot scalar does when slot 100 only
+        # exists in long feeds. Dropped at inference together with the rest of the position towers.
+        self.pal_len = nn.Embedding(N_LEN * N_BUCKETS, 1) if cfg.get("pal_len") else None
+        if self.pal_len is not None:
+            nn.init.zeros_(self.pal_len.weight)
         # sem_ids: residual k-means codes of the item embedding (avito.semantic_ids), a learned embedding per level is
         # added to candidates and history events; code K stands for a missing embedding. Centroids are a buffer, so a
         # checkpoint carries them.
@@ -503,6 +517,9 @@ class Ranker(nn.Module):
             bias = bias + self.pal(b["pos"]).squeeze(-1)
         if self.pal_cat is not None:
             bias = bias + self.pal_cat(b["c_cat"] * N_BUCKETS + bucketize(b["pos"])).squeeze(-1)
+        if self.pal_len is not None:
+            lb = len_bucket(b["c_mask"].sum(1))[:, None].expand_as(b["pos"])
+            bias = bias + self.pal_len(lb * N_BUCKETS + bucketize(b["pos"])).squeeze(-1)
         if self.pal_drop > 0 and self.training:
             bias = bias * (torch.rand(s.shape[0], 1, device=s.device) >= self.pal_drop)
         s = s + bias
@@ -623,6 +640,50 @@ def softmax_mp_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight
     return (nll / n.clamp(min=1e-6)).mean()
 
 
+def rcr_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None,
+             alpha: float = 0.1, temp: float = 1.0) -> torch.Tensor:
+    """Regression-compatible listwise objective (Yan et al., CIKM 2023, Google): a pointwise sigmoid cross-entropy
+    plus a listwise CE computed on the sigmoid-normalised scores p_i = sigmoid(s_i) / sum_j sigmoid(s_j), not on a
+    softmax of the logits. Both terms reach their minimum at the same calibrated p(click), so the model stays
+    calibrated while getting the listwise efficiency that matters at ~1.5 positives per feed.
+
+    alpha is the weight of the listwise term. Both terms are feed means, so a 300-candidate feed and a 5-candidate
+    feed count the same, as in the metric.
+    """
+    s = s.float() / temp
+    pos = (y > 0) & mask
+    w = mask if weight is None else mask * weight
+    den = w.sum(1).clamp(min=1e-6)
+    bce = F.binary_cross_entropy_with_logits(s.masked_fill(~mask, 0.0), (y > 0).float(), reduction="none")
+    bce = (bce * w).sum(1) / den
+    log_sig = F.logsigmoid(s).masked_fill(~mask, -1e4)
+    logp = log_sig - torch.logsumexp(log_sig, 1, keepdim=True)
+    wp = w * pos
+    nll = -(logp * wp).sum(1) / wp.sum(1).clamp(min=1e-6)
+    return ((1.0 - alpha) * bce + alpha * nll).mean()
+
+
+def pair_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None,
+              alpha: float = 0.9) -> torch.Tensor:
+    """Combined-Pair (Tencent, KDD 2024): alpha * BCE + (1 - alpha) * RankNet over positive x negative pairs.
+
+    At low CTR the BCE gradient on a negative is proportional to its predicted probability and dies, so the model
+    under-fits the negatives; the pairwise term restores a gradient there and the two are sign-aligned. Their online
+    alpha was 0.9 (BCE-heavy) at CTR 0.1-2%, the same regime as here.
+    """
+    s = s.float()
+    pos = (y > 0) & mask
+    neg = (y <= 0) & mask
+    w = mask if weight is None else mask * weight
+    bce = F.binary_cross_entropy_with_logits(s.masked_fill(~mask, 0.0), (y > 0).float(), reduction="none")
+    bce = (bce * w).sum(1) / w.sum(1).clamp(min=1e-6)
+    pair = F.softplus(-(s[:, :, None] - s[:, None, :]))          # (b, pos_i, neg_j)
+    pair_mask = pos[:, :, None] & neg[:, None, :]
+    pw = pair_mask.to(s.dtype) * (w[:, :, None] * w[:, None, :])
+    rank = (pair * pw).sum((1, 2)) / pw.sum((1, 2)).clamp(min=1e-6)
+    return (alpha * bce + (1.0 - alpha) * rank).mean()
+
+
 def lambda_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
     """LambdaRank: logistic loss over positive x negative pairs, weighted by |delta NDCG| of swapping them.
 
@@ -690,6 +751,10 @@ def rank_loss(s: torch.Tensor, y: torch.Tensor, mask: torch.Tensor, weight: torc
     if name == "softmax_mp":
         return softmax_mp_loss(s, y, mask, weight, cfg.get("loss_norm", "idcg"), cfg.get("loss_temp", 1.0),
                                cfg.get("loss_null", False))
+    if name == "rcr":
+        return rcr_loss(s, y, mask, weight, cfg.get("loss_alpha", 0.1), cfg.get("loss_temp", 1.0))
+    if name == "pair":
+        return pair_loss(s, y, mask, weight, cfg.get("loss_alpha", 0.9))
     if name == "corr":
         return corr_loss(s, y, mask, weight)
     raise ValueError(f"unknown loss {name}")

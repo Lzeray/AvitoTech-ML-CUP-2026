@@ -41,7 +41,6 @@
   ],
   "hist_gru": true,
   "loss": "softmax_mp",
-  "loss_null": true,
   "loss_temp": 1.0,
   "loss_norm": "idcg"
 }
