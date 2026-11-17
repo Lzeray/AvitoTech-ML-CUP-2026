@@ -26,6 +26,13 @@ def z(col: str) -> pl.Expr:
     return (pl.col(col) - pl.col(col).mean().over("feed_id")) / (pl.col(col).std().over("feed_id") + 1e-9)
 
 
+def zmean(dfs: list[pl.DataFrame]) -> pl.DataFrame:
+    """Mean of within-feed z-scores of several predictions covering the same (feed_id, item_id) pairs."""
+    zs = [df.select(*KEYS, z("score").alias("score")) for df in dfs]
+    return (pl.concat(zs).group_by(KEYS).agg(pl.col("score").mean())
+            .select(*KEYS, pl.col("score").cast(pl.Float32)))
+
+
 def combine(base: pl.DataFrame, runs: dict[str, float], covis: dict[str, float], fname: str, covis_file: str) -> pl.DataFrame:
     df = base
     for r in runs:

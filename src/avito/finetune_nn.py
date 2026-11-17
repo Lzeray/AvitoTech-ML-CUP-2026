@@ -2,6 +2,9 @@
 
 Every epoch is scored out-of-fold, so the curve shows whether val feeds add anything on top of the train stream.
 With --predict-test the model is then refit on the whole val for the best epoch count and predicts test.
+With --bag-test the refit is replaced by bagging: each fold model (trained without its own fold) predicts test at
+the common best epoch, and pred_test is the mean of their within-feed z-scores (variance reduction over the single
+refit; the val OOF curve stays the honest estimate, the bag itself can only be judged on test).
 
     python -m avito.finetune_nn --run nn_v1 --name nn_v1_ft --lr 1e-4 --epochs 6 [--predict-test | --refit-only]
 
@@ -25,6 +28,7 @@ import polars as pl
 import torch
 from torch.utils.data import DataLoader
 
+from avito.blend_z import zmean
 from avito.data import WORK_DIR, item_embeddings, part_files
 from avito.metric import ndcg
 from avito.nn_data import Part, TrainStream, collate, eval_batches
@@ -141,6 +145,20 @@ def refit_and_predict(state: dict, cfg: dict, parts: list[Part], mm, a, device, 
     te.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / "pred_test.parquet")
 
 
+def bag_and_predict(fold_states: dict, best: int, cfg: dict, device, out) -> None:
+    """Bagging of the fold models instead of the single refit: every fold model saw 4/5 of val, so their test
+    predictions average out the fine-tune noise (the ft gain is ~0.0008, of the same order as its variance)."""
+    model = Ranker(cfg).to(device)
+    te = eval_batches("test", cfg["max_hist"], extra=extra_of(cfg))
+    dfs = []
+    for k, states in sorted(fold_states.items()):
+        model.load_state_dict(states[best])
+        df = predict(model, te, device)
+        df.select("feed_id", "item_id", pl.col("score").cast(pl.Float32)).write_parquet(out / f"pred_test_fold{k}.parquet")
+        dfs.append(df)
+    zmean(dfs).write_parquet(out / "pred_test.parquet")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True, help="run dir with best.pt to start from")
@@ -163,7 +181,10 @@ def main() -> None:
     ap.add_argument("--sam", type=float, default=0.0, help="SAM radius rho (0 = plain AdamW steps)")
     ap.add_argument("--soup", type=float, default=0.0, help="WiSE-FT weight of the fine-tuned model (0 = off, 0.5 = half soup)")
     ap.add_argument("--soup-test", action="store_true", help="also use the soup weights for the refit / test prediction")
+    ap.add_argument("--bag-test", action="store_true", help="with --predict-test: bag the fold models instead of refit")
     a = ap.parse_args()
+    if a.bag_test and (not a.predict_test or a.refit_only):
+        ap.error("--bag-test requires --predict-test and no --refit-only")
 
     torch.set_num_threads(4)
     torch.set_float32_matmul_precision("high")
@@ -214,6 +235,7 @@ def main() -> None:
     oof = np.zeros((a.epochs, df.height), dtype=np.float32)
     oof_soup = np.zeros_like(oof) if a.soup else None
     soup_model = Ranker(cfg).to(device) if a.soup else None
+    fold_states = {} if a.bag_test else None  # fold -> epoch -> EMA weights on CPU, for the test-time bag
     for k in range(a.folds):
         keep = [f != k for f in part_folds]
         mask = row_fold == k
@@ -221,6 +243,8 @@ def main() -> None:
         for e, ema in enumerate(train_epochs(state, cfg, parts, mm, keep, a, device, a.seed + k, tr)):
             s = predict(ema, va, device)["score"].to_numpy()
             oof[e, mask] = s[mask]
+            if fold_states is not None:
+                fold_states.setdefault(k, {})[e] = {t: v.detach().to("cpu", copy=True) for t, v in ema.state_dict().items()}
             rec = {"fold": k, "epoch": e + 1, "ndcg": ndcg(fid[mask], s[mask], tgt[mask]), "base": f_base,
                    "elapsed": time.time() - t0}
             if soup_model is not None:
@@ -245,12 +269,15 @@ def main() -> None:
             out / "oof_val_soup.parquet")
 
     if a.predict_test:
-        a.epochs = best + 1
-        refit_and_predict(state, cfg, parts, mm, a, device, out, tr)
+        if a.bag_test:
+            bag_and_predict(fold_states, best, cfg, device, out)
+        else:
+            a.epochs = best + 1
+            refit_and_predict(state, cfg, parts, mm, a, device, out, tr)
 
     (out / "run.json").write_text(json.dumps({"args": vars(a), "start": a.run, "start_ndcg": base_ndcg, "oof_by_epoch": curve,
                                               "best_epoch": best + 1, "val_all": curve[best],
-                                              "oof_soup_by_epoch": curve_soup}, indent=2))
+                                              "oof_soup_by_epoch": curve_soup, "bag_test": a.bag_test}, indent=2))
     print(f"DONE in {time.time() - t0:.0f}s best epoch {best + 1} OOF {curve[best]:.5f} (start {base_ndcg:.5f})", flush=True)
 
 
