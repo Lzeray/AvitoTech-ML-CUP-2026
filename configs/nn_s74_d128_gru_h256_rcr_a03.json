@@ -41,5 +41,5 @@
   ],
   "hist_gru": true,
   "loss": "rcr",
-  "loss_alpha": 0.3
+  "loss_alpha": 0.9
 }
