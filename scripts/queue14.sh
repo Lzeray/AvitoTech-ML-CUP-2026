@@ -10,7 +10,8 @@ export PYTHONPATH=/root/avito/src:${PYTHONPATH:-}
 PY=${PY:-/root/gpu-test/.venv/bin/python}
 ST=/root/avito/q_seeds.status
 echo "$(date +%T) QUEUE14 start, waiting for queue13" >> $ST
-while pgrep -f "queue13\.sh" >/dev/null; do sleep 60; done
+# anchored: the tmux server's cmdline contains the queue13 session-creation string and would match forever
+while pgrep -f "^bash ./queue13\.sh" >/dev/null; do sleep 60; done
 echo "$(date +%T) queue13 finished" >> $ST
 
 T5="nn_s57_d128_gru_h256_s42_ftsam nn_s56_d128_gru_attn_s42_ft2e5 nn_s57_d128_gru_h256_s43_ft2e5 nn_s54_d128_diff_ls_s44_ft2e5 nn_s57_d128_gru_h256_s44_ft2e5"
