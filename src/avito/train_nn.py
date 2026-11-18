@@ -24,7 +24,7 @@ from avito.data import WORK_DIR, item_embeddings, part_files
 from avito.meta_weights import MetaWeights
 from avito.metric import ndcg
 from avito.nn_data import Part, TrainStream, collate, eval_batches
-from avito.nn_model import Ranker, prod_order_loss, rank_loss, train_loss_inputs
+from avito.nn_model import Ranker, bucketize, prod_order_loss, rank_loss, train_loss_inputs
 from avito.splits import half_a
 
 
@@ -224,9 +224,12 @@ def main() -> None:
         if not is_val:
             augment(d, cfg)
         prod_w = cfg.get("prod_aux", 0.0) if not is_val else 0.0
+        gr = cfg.get("grad_rev", 0.0) if not is_val else 0.0
         with torch.autocast("cuda", dtype=torch.bfloat16):
             if prod_w:
                 s, sp = model.train_logits(d, with_prod=True)
+            elif gr:
+                s, z = model.train_logits(d, with_z=True)
             else:
                 s = model(d) if is_val else model.train_logits(d)  # val feeds are randomized: nothing for PAL to explain
         loss_mask, loss_w = (d["c_mask"], None) if is_val else train_loss_inputs(d, cfg)
@@ -240,6 +243,10 @@ def main() -> None:
             pl_aux = prod_order_loss(sp, d["pos"], d["c_mask"])
             loss = loss + prod_w * pl_aux
             aux_sum += pl_aux.item()
+        if gr:
+            al = model.adv_logits(z)
+            m = d["c_mask"]
+            loss = loss + torch.nn.functional.cross_entropy(al[m], bucketize(d["pos"])[m])
         if aux_w and not is_val:
             # auxiliary feedback prediction on the user's own history (avito.pretrain_hist.history_task, hard_neg):
             # a pseudo feed of the next held-out events, target-like sources are positives

@@ -6,7 +6,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from avito.pretrain_hist import history_task  # noqa: E402
-from avito.nn_model import N_BASE, RANK_COLS, Z_COLS, Ranker, lambda_loss, listwise_loss, numeric_features, prod_order_loss, set_pl_loss, train_loss_inputs  # noqa: E402
+from avito.nn_model import N_BASE, N_BUCKETS, RANK_COLS, Z_COLS, GradRev, Ranker, bucketize, lambda_loss, listwise_loss, numeric_features, prod_order_loss, set_pl_loss, train_loss_inputs  # noqa: E402
 
 CFG = {"d": 16, "heads": 2, "dropout": 0.0, "hist_tokens": 8, "hist_layers": 1, "cand_layers": 1, "use_pal": True}
 
@@ -604,3 +604,22 @@ def test_muon_orthogonalises_and_combined_round_trips():
     opt2 = Combined(Muon([{"params": mu, "lr_scale": 40.0}], lr=0.02), torch.optim.AdamW(rest, lr=5e-4))
     opt2.load_state_dict(sd)
     assert len(opt2.param_groups) == len(opt.param_groups) and opt2.param_groups[0]["lr_scale"] == 40.0
+
+
+def test_grad_rev_reverses_and_scales_gradient():
+    x = torch.randn(4, 8, requires_grad=True)
+    GradRev.apply(x, 0.6).sum().backward()
+    assert torch.allclose(x.grad, -0.6 * torch.ones_like(x))
+
+
+def test_grad_rev_head_and_reversed_trunk_gradient():
+    assert Ranker(CFG).adv_head is None
+    model = Ranker({**CFG, "grad_rev": 0.6})
+    d = batch()
+    s, z = model.train_logits(d, with_z=True)
+    al = model.adv_logits(z)
+    assert al.shape == (d["pos"].shape[0], d["pos"].shape[1], N_BUCKETS)
+    m = d["c_mask"]
+    torch.nn.functional.cross_entropy(al[m], bucketize(d["pos"])[m]).backward()
+    assert model.adv_head[0].weight.grad is not None
+    assert model.c_emb.weight.grad is not None

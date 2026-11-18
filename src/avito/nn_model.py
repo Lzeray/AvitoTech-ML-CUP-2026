@@ -28,6 +28,21 @@ def bucketize(pos: torch.Tensor) -> torch.Tensor:
     return torch.bucketize(pos, torch.tensor(POS_EDGES, device=pos.device), right=True)
 
 
+class GradRev(torch.autograd.Function):
+    """Identity forward, negated-scaled backward (Zhuang et al., KDD 2023, arXiv 2212.13937): the adversarial
+    head learns to predict the prod position from the candidate representation, while the trunk is pushed to
+    make that prediction impossible — f1-f5 carry prod-position proxies that do not exist on shuffled eval."""
+
+    @staticmethod
+    def forward(ctx, x, eta):
+        ctx.eta = eta
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return -ctx.eta * grad, None
+
+
 def len_bucket(n_cands: torch.Tensor) -> torch.Tensor:
     """Feed length bucket, from the number of valid candidates per feed."""
     return torch.bucketize(n_cands - 1, torch.tensor(LEN_EDGES, device=n_cands.device), right=True)
@@ -314,6 +329,8 @@ class Ranker(nn.Module):
         self.c_blocks = nn.ModuleList(CandBlock(d, heads, dr, bool(cfg.get("cross_pw"))) for _ in range(cfg["cand_layers"]))
         self.norm = nn.LayerNorm(d)
         self.head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(dr), nn.Linear(d, 1))
+        self.grad_rev = float(cfg.get("grad_rev", 0.0))
+        self.adv_head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, N_BUCKETS)) if self.grad_rev else None
         # pos_input: the train position also enters the head as an embedding, so it can interact with the candidate;
         # at inference (val/test have no positions) a constant position `pos_infer` is plugged in instead
         self.pos_in = nn.Embedding(300, d) if cfg.get("pos_input") else None
@@ -510,7 +527,11 @@ class Ranker(nn.Module):
         with torch.autocast(z.device.type, enabled=False):
             return self.prod_head(z.float()).squeeze(-1)
 
-    def train_logits(self, b: dict, with_prod: bool = False):
+    def adv_logits(self, z: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(z.device.type, enabled=False):
+            return self.adv_head(GradRev.apply(z.float(), self.grad_rev))
+
+    def train_logits(self, b: dict, with_prod: bool = False, with_z: bool = False):
         s, z = self(b, return_z=True)
         bias = torch.zeros_like(s)
         if self.pal is not None:
@@ -527,6 +548,8 @@ class Ranker(nn.Module):
             s = s + self.pal_terminal * b["terminal"]
         if with_prod:
             return s, self.prod_logits(z)
+        if with_z:
+            return s, z
         return s
 
 
